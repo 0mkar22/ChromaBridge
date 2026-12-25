@@ -1,0 +1,422 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { openPath } from "@tauri-apps/plugin-opener";
+import type {
+  AiVisionRefinement,
+  AdaptiveProposal,
+  ApplyResult,
+  AppSettings,
+  BatchJobRequest,
+  BatchProgressEvent,
+  BatchScanResult,
+  BatchSummary,
+  CameraPhotoDetectedEvent,
+  CameraPhotoLoadedEvent,
+  CameraPhotoPrintedEvent,
+  CameraPhotoSavedEvent,
+  FineTuneParams,
+  FormatFilter,
+  GradeSpec,
+  LiveCaptureDynamicSettings,
+  LiveCaptureStartRequest,
+  LiveCaptureStatus,
+  LoadedImagePayload,
+  OverlayAssetPreview,
+  OverlayConfig,
+  OverlayPresetMeta,
+  PhotoshopStatus,
+  PreviewLutPayload,
+  PrinterInfo,
+  PrintJobConfig,
+  QrEcLevel,
+  QrPreviewPayload,
+  ReferenceAnalysisPayload,
+  SavedLookMeta,
+  SnapshotCaptureResult,
+  TetherCameraInfo,
+  TetherSessionErrorEvent,
+  TetherSessionStatus,
+  ConnectTetherRequest,
+  ThumbnailPayload,
+  UsbCameraDevice,
+} from "../types/chroma";
+
+export const ALL_SUPPORTED_IMAGE_EXTENSIONS = [
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "tif",
+  "tiff",
+  "cr2",
+  "cr3",
+  "nef",
+  "arw",
+  "dng",
+];
+
+export const chromaApi = {
+  checkPhotoshopStatus: () => invoke<PhotoshopStatus>("check_photoshop_status"),
+
+  grabActiveCanvas: () => invoke<LoadedImagePayload>("grab_active_canvas"),
+
+  loadLocalImage: (path: string) =>
+    invoke<LoadedImagePayload>("load_local_image", { path }),
+
+  loadClipboardImage: (bytesBase64: string, label: string) =>
+    invoke<LoadedImagePayload>("load_clipboard_image", { bytesBase64, label }),
+
+  loadReferenceFromPath: (path: string) =>
+    invoke<ReferenceAnalysisPayload>("load_reference_from_path", { path }),
+
+  loadReferenceFromBytes: (bytesBase64: string, name: string) =>
+    invoke<ReferenceAnalysisPayload>("load_reference_from_bytes", {
+      bytesBase64,
+      name,
+    }),
+
+  saveReferenceLook: (name: string) =>
+    invoke<SavedLookMeta>("save_reference_look", { name }),
+
+  listSavedLooks: () => invoke<SavedLookMeta[]>("list_saved_looks"),
+
+  selectSavedLook: (id: string) =>
+    invoke<ReferenceAnalysisPayload>("select_saved_look", { id }),
+
+  deleteSavedLook: (id: string) => invoke<void>("delete_saved_look", { id }),
+
+  computePreviewLut: (grade: GradeSpec) =>
+    invoke<PreviewLutPayload>("compute_preview_lut", { grade }),
+
+  exportCubeLut: (
+    grade: GradeSpec,
+    fineTune: FineTuneParams,
+    destPath: string
+  ) => invoke<string>("export_cube_lut", { grade, fineTune, destPath }),
+
+  exportStandaloneGradedImage: (
+    sourcePath: string | null,
+    destPath: string,
+    grade: GradeSpec,
+    fineTune: FineTuneParams,
+    overlay?: OverlayConfig | null
+  ) =>
+    invoke<string>("export_standalone_graded_image", {
+      sourcePath,
+      destPath,
+      grade,
+      fineTune,
+      overlay: overlay ?? null,
+    }),
+
+  applyToPhotoshop: (
+    grade: GradeSpec,
+    fineTune: FineTuneParams,
+    customLabel?: string,
+    includeNativeLayers?: boolean
+  ) =>
+    invoke<ApplyResult>("apply_to_photoshop", {
+      request: {
+        grade,
+        fineTune,
+        customLabel: customLabel ?? null,
+        includeNativeLayers: includeNativeLayers ?? null,
+      },
+    }),
+
+  refineAiVision: () =>
+    invoke<[AiVisionRefinement, AdaptiveProposal[]]>("refine_ai_vision"),
+
+  scanBatchFolder: (
+    sourceDir: string,
+    outputDir: string | null,
+    filter: FormatFilter,
+    includeSubfolders: boolean
+  ) =>
+    invoke<BatchScanResult>("scan_batch_folder", {
+      config: {
+        sourceDir,
+        outputDir,
+        filter,
+        includeSubfolders,
+      },
+    }),
+
+  extractThumbnail: (path: string, maxEdge = 220) =>
+    invoke<ThumbnailPayload>("extract_thumbnail", { path, maxEdge }),
+
+  startBatchGrade: (job: BatchJobRequest) =>
+    invoke<BatchSummary>("start_batch_grade", { job }),
+
+  cancelBatchGrade: () => invoke<void>("cancel_batch_grade"),
+
+  getAppSettings: () => invoke<AppSettings>("get_app_settings"),
+
+  updateAppSettings: (settings: AppSettings) =>
+    invoke<void>("update_app_settings", { settings }),
+
+  // --- Feature 1: Live Camera Auto-Import ---
+
+  detectDcimFolders: () => invoke<string[]>("detect_dcim_folders"),
+
+  startLiveCapture: (config: LiveCaptureStartRequest) =>
+    invoke<LiveCaptureStatus>("start_live_capture", { config }),
+
+  updateLiveCaptureSettings: (settings: LiveCaptureDynamicSettings) =>
+    invoke<void>("update_live_capture_settings", { settings }),
+
+  pauseLiveCapture: (paused: boolean) =>
+    invoke<LiveCaptureStatus>("pause_live_capture", { paused }),
+
+  stopLiveCapture: () => invoke<void>("stop_live_capture"),
+
+  getLiveCaptureStatus: () =>
+    invoke<LiveCaptureStatus>("get_live_capture_status"),
+
+  saveLivePhoto: (
+    sourcePath: string,
+    outputDir: string,
+    shotIndex: number,
+    settings: LiveCaptureDynamicSettings
+  ) =>
+    invoke<{
+      savedPath: string;
+      cleanPath: string | null;
+      resolvedQrUrl: string | null;
+      printed: boolean;
+    }>("save_live_photo", {
+      request: {
+        sourcePath,
+        outputDir,
+        shotIndex,
+        settings,
+      },
+    }),
+
+  onCameraPhotoDetected: (
+    handler: (ev: CameraPhotoDetectedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<CameraPhotoDetectedEvent>("camera-photo-detected", (e) =>
+      handler(e.payload)
+    ),
+
+  onCameraPhotoLoaded: (
+    handler: (ev: CameraPhotoLoadedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<CameraPhotoLoadedEvent>("camera-photo-loaded", (e) =>
+      handler(e.payload)
+    ),
+
+  onCameraPhotoSaved: (
+    handler: (ev: CameraPhotoSavedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<CameraPhotoSavedEvent>("camera-photo-saved", (e) =>
+      handler(e.payload)
+    ),
+
+  onCameraPhotoPrinted: (
+    handler: (ev: CameraPhotoPrintedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<CameraPhotoPrintedEvent>("camera-photo-printed", (e) =>
+      handler(e.payload)
+    ),
+
+  onCameraWatcherError: (
+    handler: (msg: string) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ message: string }>("camera-watcher-error", (e) =>
+      handler(e.payload.message)
+    ),
+
+  // --- Feature 2: PNG Frame, Logo & Crisp Dynamic QR ---
+
+  loadOverlayAssetPreview: (path: string) =>
+    invoke<OverlayAssetPreview>("load_overlay_asset_preview", { path }),
+
+  generateQrPreview: (params: {
+    urlTemplate: string;
+    sampleFileName: string;
+    shotIndex: number;
+    sizePct: number;
+    fgHex: string;
+    bgHex: string;
+    quietModules: number;
+    roundedCard: boolean;
+    ecLevel: QrEcLevel;
+  }) => invoke<QrPreviewPayload>("generate_qr_preview", { req: params }),
+
+  saveOverlayPreset: (name: string, config: OverlayConfig) =>
+    invoke<OverlayPresetMeta>("save_overlay_preset", { name, config }),
+
+  listOverlayPresets: () =>
+    invoke<OverlayPresetMeta[]>("list_overlay_presets"),
+
+  loadOverlayPreset: (id: string) =>
+    invoke<OverlayConfig>("load_overlay_preset", { id }),
+
+  deleteOverlayPreset: (id: string) =>
+    invoke<void>("delete_overlay_preset", { id }),
+
+  pickPngFile: async (title: string): Promise<string | null> => {
+    const selected = await open({
+      title,
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Transparent PNG Overlay", extensions: ["png"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  // --- Feature 3: Direct Printing ---
+
+  listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
+
+  listUsbCameras: () => invoke<UsbCameraDevice[]>("list_usb_cameras"),
+
+  // --- Feature 4: Direct USB PTP Camera Tethering (Sony / Canon / Nikon / PTP) ---
+
+  listTetherCameras: () => invoke<TetherCameraInfo[]>("list_tether_cameras"),
+
+  connectTetherCamera: (request: ConnectTetherRequest) =>
+    invoke<TetherSessionStatus>("connect_tether_camera", { request }),
+
+  disconnectTetherCamera: () => invoke<void>("disconnect_tether_camera"),
+
+  getTetherSessionStatus: () =>
+    invoke<TetherSessionStatus>("get_tether_session_status"),
+
+  startTetherLiveView: (
+    onBinaryJpegFrame: (frame: ArrayBuffer | Uint8Array | number[]) => void
+  ) => {
+    const onFrame = new Channel<ArrayBuffer | Uint8Array | number[]>(
+      onBinaryJpegFrame
+    );
+    return invoke<void>("start_tether_live_view", { onFrame });
+  },
+
+  stopTetherLiveView: () => invoke<void>("stop_tether_live_view"),
+
+  triggerTetherShutter: () => invoke<void>("trigger_tether_shutter"),
+
+  onTetherSessionError: (
+    handler: (ev: TetherSessionErrorEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<TetherSessionErrorEvent>("tether-session-error", (e) =>
+      handler(e.payload)
+    ),
+
+  processCameraSnapshot: (params: {
+    bytesBase64: string;
+    fileName: string;
+    outputDir: string | null;
+    autoSave: boolean;
+    shotIndex: number;
+    settings: LiveCaptureDynamicSettings;
+  }) =>
+    invoke<SnapshotCaptureResult>("process_camera_snapshot", {
+      request: params,
+    }),
+
+  printImage: (params: {
+    alreadyRenderedPath?: string | null;
+    sourcePath?: string | null;
+    grade: GradeSpec;
+    fineTune: FineTuneParams;
+    overlay?: OverlayConfig | null;
+    printJob: PrintJobConfig;
+  }) =>
+    invoke<string>("print_image", {
+      request: {
+        alreadyRenderedPath: params.alreadyRenderedPath ?? null,
+        sourcePath: params.sourcePath ?? null,
+        grade: params.grade,
+        fineTune: params.fineTune,
+        overlay: params.overlay ?? null,
+        printJob: params.printJob,
+      },
+    }),
+
+  // --- Shared Window & Dialog Helpers ---
+
+  onBatchProgress: (
+    handler: (ev: BatchProgressEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<BatchProgressEvent>("batch-progress", (event) =>
+      handler(event.payload)
+    ),
+
+  setAlwaysOnTop: async (pinned: boolean): Promise<void> => {
+    await getCurrentWindow().setAlwaysOnTop(pinned);
+  },
+
+  pickImageFile: async (title: string): Promise<string | null> => {
+    const selected = await open({
+      title,
+      multiple: false,
+      directory: false,
+      filters: [
+        {
+          name: "Photos & Camera RAW",
+          extensions: ALL_SUPPORTED_IMAGE_EXTENSIONS,
+        },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickFolder: async (title: string): Promise<string | null> => {
+    const selected = await open({
+      title,
+      multiple: false,
+      directory: true,
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickSaveCubePath: async (defaultName: string): Promise<string | null> => {
+    const selected = await save({
+      title: "Export 33x33x33 3D LUT (.cube)",
+      defaultPath: `${defaultName.replace(/[^a-zA-Z0-9_-]/g, "_")}.cube`,
+      filters: [{ name: "3D LUT (.cube)", extensions: ["cube"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickSaveImagePath: async (defaultName: string): Promise<string | null> => {
+    const base = defaultName.replace(/\.[^.]+$/, "");
+    const selected = await save({
+      title: "Save Graded Image",
+      defaultPath: `${base}_graded.jpg`,
+      filters: [
+        { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+        { name: "Lossless PNG", extensions: ["png"] },
+        { name: "16-bit TIFF", extensions: ["tif", "tiff"] },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  openFolderInExplorer: async (folderPath: string): Promise<void> => {
+    await openPath(folderPath);
+  },
+
+  onNativeFileDrop: (
+    onDrop: (paths: string[], x: number, y: number) => void,
+    onHoverState?: (hovering: boolean) => void
+  ): Promise<UnlistenFn> => {
+    return getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "over" || event.payload.type === "enter") {
+        onHoverState?.(true);
+      } else if (event.payload.type === "leave") {
+        onHoverState?.(false);
+      } else if (event.payload.type === "drop") {
+        onHoverState?.(false);
+        const pos = event.payload.position;
+        onDrop(event.payload.paths, pos.x, pos.y);
+      }
+    });
+  },
+};

@@ -1,0 +1,1063 @@
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
+  Aperture,
+  Check,
+  Eye,
+  FlipHorizontal2,
+  Grid3x3,
+  GripHorizontal,
+  Maximize2,
+  Minimize2,
+  MoveHorizontal,
+  PowerOff,
+  Printer,
+  RefreshCw,
+  Save,
+  Sparkles,
+} from "lucide-react";
+import { WebGlLutRenderer } from "../lib/webglLutRenderer";
+import type {
+  Anchor9,
+  CameraResolutionPreset,
+  FineTuneParams,
+  LiveFeedSelectionConfig,
+  LiveFilmstripItem,
+  OverlayConfig,
+  OverlayVisualAssets,
+  PreviewLutPayload,
+} from "../types/chroma";
+
+interface CameraFeedViewProps {
+  selection: LiveFeedSelectionConfig;
+  previewLut: PreviewLutPayload | null;
+  fineTune: FineTuneParams;
+  overlayConfig: OverlayConfig;
+  overlayAssets: OverlayVisualAssets;
+  liveFilmstrip: LiveFilmstripItem[];
+  activeLiveShotIndex: number | null;
+  busyCapturing: boolean;
+  isWideLayout: boolean;
+  stackedHeight: number;
+  isExpanded: boolean;
+  onResizeStackedHeight: (nextHeight: number) => void;
+  onToggleExpand: () => void;
+  onDisconnect: () => void;
+  onAnalyzeSceneFrame: (dataUrl: string, label: string) => void;
+  onCaptureSnapshot: (fullResDataUrl: string) => void;
+  onSelectLiveShot: (item: LiveFilmstripItem) => void;
+  onSaveLiveShot: (item: LiveFilmstripItem) => void;
+  onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
+}
+
+function computeAnchorPos(
+  canvasW: number,
+  canvasH: number,
+  itemW: number,
+  itemH: number,
+  anchor: Anchor9,
+  marginPct: number
+): { x: number; y: number } {
+  const shorter = Math.min(canvasW, canvasH);
+  const margin = Math.round(
+    shorter * (Math.min(20, Math.max(0, marginPct)) / 100)
+  );
+  const maxX = Math.max(0, canvasW - itemW);
+  const maxY = Math.max(0, canvasH - itemH);
+
+  let x = 0;
+  if (
+    anchor === "top_left" ||
+    anchor === "middle_left" ||
+    anchor === "bottom_left"
+  ) {
+    x = Math.min(margin, maxX);
+  } else if (
+    anchor === "top_center" ||
+    anchor === "center" ||
+    anchor === "bottom_center"
+  ) {
+    x = Math.round(maxX / 2);
+  } else {
+    x = Math.max(0, maxX - margin);
+  }
+
+  let y = 0;
+  if (
+    anchor === "top_left" ||
+    anchor === "top_center" ||
+    anchor === "top_right"
+  ) {
+    y = Math.min(margin, maxY);
+  } else if (
+    anchor === "middle_left" ||
+    anchor === "center" ||
+    anchor === "middle_right"
+  ) {
+    y = Math.round(maxY / 2);
+  } else {
+    y = Math.max(0, maxY - margin);
+  }
+
+  return { x, y };
+}
+
+function formatCameraStreamError(err: unknown, label: string): string {
+  const name =
+    err && typeof err === "object" && "name" in err
+      ? String((err as { name: string }).name)
+      : "";
+  const msg = err instanceof Error ? err.message : String(err);
+
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return `"${label}" is currently in use by another application (such as Canon EOS Utility, Sony Imaging Edge, Nikon NX Tether, OBS, or Zoom). Close the other app's camera view and click Retry.`;
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return `Camera permission was denied by the OS. Enable Camera access for ChromaBridge in System Privacy & Security settings, then click Retry.`;
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return `"${label}" is no longer connected. Check the USB/HDMI cable or refresh the camera list.`;
+  }
+  return `Unable to open camera stream (${name || "Error"}): ${msg}`;
+}
+
+async function openCameraStreamWithFallback(
+  deviceId: string,
+  preset: CameraResolutionPreset
+): Promise<MediaStream> {
+  const exactDevice = deviceId ? { exact: deviceId } : undefined;
+  const attempts: MediaTrackConstraints[] = [];
+
+  if (preset === "auto") {
+    attempts.push({
+      deviceId: exactDevice,
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 30 },
+    });
+  } else if (preset === "1080p") {
+    attempts.push({
+      deviceId: exactDevice,
+      width: { exact: 1920 },
+      height: { exact: 1080 },
+    });
+    attempts.push({
+      deviceId: exactDevice,
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+    });
+  } else if (preset === "720p") {
+    attempts.push({
+      deviceId: exactDevice,
+      width: { exact: 1280 },
+      height: { exact: 720 },
+    });
+    attempts.push({
+      deviceId: exactDevice,
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+    });
+  }
+
+  // Universal fallback if specific resolution constraint is unsupported by capture card / webcam
+  attempts.push(exactDevice ? { deviceId: exactDevice } : true as unknown as MediaTrackConstraints);
+
+  let lastErr: unknown = null;
+  for (const videoConstraint of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: videoConstraint,
+      });
+    } catch (err) {
+      lastErr = err;
+      const errName =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name: string }).name)
+          : "";
+      // Only fall through on constraint errors; stop immediately if hardware is locked or denied
+      if (
+        errName !== "OverconstrainedError" &&
+        errName !== "ConstraintNotSatisfiedError"
+      ) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error("Failed opening camera video stream.");
+}
+
+export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
+  selection,
+  previewLut,
+  fineTune,
+  overlayConfig,
+  overlayAssets,
+  liveFilmstrip,
+  activeLiveShotIndex,
+  busyCapturing,
+  isWideLayout,
+  stackedHeight,
+  isExpanded,
+  onResizeStackedHeight,
+  onToggleExpand,
+  onDisconnect,
+  onAnalyzeSceneFrame,
+  onCaptureSnapshot,
+  onSelectLiveShot,
+  onSaveLiveShot,
+  onQuickPrintLiveShot,
+}) => {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendererRef = useRef<WebGlLutRenderer | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // Live render refs so the 60 FPS rAF loop always reads latest uniforms without restarting the stream
+  const splitPosRef = useRef<number>(0.5);
+  const holdBeforeRef = useRef<boolean>(false);
+  const fineTuneRef = useRef<FineTuneParams>(fineTune);
+  const mirrorRef = useRef<boolean>(false);
+  const liveGradeRef = useRef<boolean>(true);
+
+  const [connecting, setConnecting] = useState<boolean>(true);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const [streamDims, setStreamDims] = useState<{ w: number; h: number }>({
+    w: 1280,
+    h: 720,
+  });
+
+  const [liveGradeEnabled, setLiveGradeEnabled] = useState<boolean>(true);
+  const [mirror, setMirror] = useState<boolean>(false);
+  const [showGrid, setShowGrid] = useState<boolean>(false);
+  const [splitPos, setSplitPos] = useState<number>(0.5);
+  const [holdBefore, setHoldBefore] = useState<boolean>(false);
+  const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
+  const [isResizingStage, setIsResizingStage] = useState<boolean>(false);
+
+  const [viewportBox, setViewportBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  splitPosRef.current = splitPos;
+  holdBeforeRef.current = holdBefore;
+  fineTuneRef.current = fineTune;
+  mirrorRef.current = mirror;
+  liveGradeRef.current = liveGradeEnabled;
+
+  const stopActiveTracks = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          track.onended = null;
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  // Guarantee hardware camera release if window closes or reloads
+  useEffect(() => {
+    const onBeforeUnload = () => stopActiveTracks();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      stopActiveTracks();
+    };
+  }, [stopActiveTracks]);
+
+  // Initialize WebGL2 renderer once
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const renderer = new WebGlLutRenderer(canvas);
+      rendererRef.current = renderer;
+      return () => {
+        renderer.dispose();
+        rendererRef.current = null;
+      };
+    } catch (err) {
+      setStreamError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  // Push latest 17x17x17 LUT into WebGL2 3D texture whenever grade changes
+  useEffect(() => {
+    if (!rendererRef.current) return;
+    if (previewLut) {
+      rendererRef.current.setLut(previewLut.size, previewLut.data);
+    } else {
+      rendererRef.current.uploadIdentityLut(17);
+    }
+  }, [previewLut]);
+
+  const syncFittedBox = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage || streamDims.w <= 0 || streamDims.h <= 0) return;
+    const rect = stage.getBoundingClientRect();
+    const availW = Math.max(60, rect.width - 16);
+    const availH = Math.max(60, rect.height - 16);
+    const aspect = streamDims.w / streamDims.h;
+
+    let drawW = availW;
+    let drawH = drawW / aspect;
+    if (drawH > availH) {
+      drawH = availH;
+      drawW = drawH * aspect;
+    }
+    drawW = Math.round(drawW);
+    drawH = Math.round(drawH);
+
+    setViewportBox({
+      left: Math.round((rect.width - drawW) * 0.5),
+      top: Math.round((rect.height - drawH) * 0.5),
+      width: drawW,
+      height: drawH,
+    });
+  }, [streamDims]);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const ro = new ResizeObserver(() => syncFittedBox());
+    ro.observe(stage);
+    syncFittedBox();
+    return () => ro.disconnect();
+  }, [syncFittedBox]);
+
+  const grabFrameDataUrl = useCallback(
+    (maxEdge?: number, respectMirror = false): string | null => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        return null;
+      }
+      let w = video.videoWidth;
+      let h = video.videoHeight;
+      if (maxEdge && Math.max(w, h) > maxEdge) {
+        const scale = maxEdge / Math.max(w, h);
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
+      }
+      const offscreen = document.createElement("canvas");
+      offscreen.width = w;
+      offscreen.height = h;
+      const ctx = offscreen.getContext("2d");
+      if (!ctx) return null;
+      if (respectMirror && mirrorRef.current) {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(video, 0, 0, w, h);
+      return offscreen.toDataURL("image/jpeg", 0.96);
+    },
+    []
+  );
+
+  // Sidebar "Capture Snapshot" button fires this event so it shares the same full-res grab path
+  useEffect(() => {
+    const onTrigger = () => {
+      if (busyCapturing) return;
+      const fullUrl = grabFrameDataUrl(undefined, true);
+      if (fullUrl) onCaptureSnapshot(fullUrl);
+    };
+    window.addEventListener("cb-trigger-snapshot", onTrigger);
+    return () => window.removeEventListener("cb-trigger-snapshot", onTrigger);
+  }, [busyCapturing, grabFrameDataUrl, onCaptureSnapshot]);
+
+  // Connect to selected camera & run WebGL2 video frame loop
+  useEffect(() => {
+    let cancelled = false;
+    stopActiveTracks();
+    setConnecting(true);
+    setStreamError(null);
+
+    (async () => {
+      try {
+        const stream = await openCameraStreamWithFallback(
+          selection.deviceId,
+          selection.resolution
+        );
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+
+        const vTrack = stream.getVideoTracks()[0];
+        if (vTrack) {
+          vTrack.onended = () => {
+            if (!cancelled) {
+              stopActiveTracks();
+              setStreamError(
+                `"${selection.deviceLabel}" was unplugged or stopped streaming. Reconnect the camera and click Retry.`
+              );
+            }
+          };
+        }
+
+        const video = videoRef.current;
+        if (!video) return;
+        video.srcObject = stream;
+        await video.play();
+
+        if (cancelled) return;
+        const vw = video.videoWidth || 1280;
+        const vh = video.videoHeight || 720;
+        setStreamDims({ w: vw, h: vh });
+        if (canvasRef.current) {
+          canvasRef.current.width = vw;
+          canvasRef.current.height = vh;
+        }
+        setConnecting(false);
+
+        // Grab an initial proxy frame after auto-exposure settles (~300ms) so Rust computes real scene diagnostics/LUT
+        setTimeout(() => {
+          if (cancelled) return;
+          const proxyUrl = grabFrameDataUrl(960, false);
+          if (proxyUrl) {
+            onAnalyzeSceneFrame(proxyUrl, `${selection.deviceLabel} (Live)`);
+          }
+        }, 320);
+
+        const tick = () => {
+          if (cancelled) return;
+          const v = videoRef.current;
+          const r = rendererRef.current;
+          if (
+            v &&
+            r &&
+            liveGradeRef.current &&
+            v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+            v.videoWidth > 0
+          ) {
+            if (
+              canvasRef.current &&
+              (canvasRef.current.width !== v.videoWidth ||
+                canvasRef.current.height !== v.videoHeight)
+            ) {
+              canvasRef.current.width = v.videoWidth;
+              canvasRef.current.height = v.videoHeight;
+              setStreamDims({ w: v.videoWidth, h: v.videoHeight });
+            }
+            r.setVideoFrame(v);
+            r.render(
+              splitPosRef.current,
+              holdBeforeRef.current,
+              fineTuneRef.current,
+              mirrorRef.current
+            );
+          }
+          rafRef.current = requestAnimationFrame(tick);
+        };
+        rafRef.current = requestAnimationFrame(tick);
+      } catch (err) {
+        if (!cancelled) {
+          setConnecting(false);
+          setStreamError(formatCameraStreamError(err, selection.deviceLabel));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      stopActiveTracks();
+    };
+  }, [
+    selection.deviceId,
+    selection.deviceLabel,
+    selection.resolution,
+    retryNonce,
+    stopActiveTracks,
+    grabFrameDataUrl,
+    onAnalyzeSceneFrame,
+  ]);
+
+  // Split-slider dragging (active when Live Grade is ON)
+  const updateSplitFromClientX = (clientX: number) => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    setSplitPos(Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)));
+  };
+
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const onMove = (e: PointerEvent) => updateSplitFromClientX(e.clientX);
+    const onUp = () => setIsDraggingSplit(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [isDraggingSplit]);
+
+  // Compact-mode height drag handle
+  useEffect(() => {
+    if (!isResizingStage) return;
+    const onMove = (e: PointerEvent) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const top = stage.getBoundingClientRect().top;
+      const maxAllowed = Math.max(260, window.innerHeight - 210);
+      onResizeStackedHeight(Math.min(maxAllowed, Math.max(220, e.clientY - top)));
+    };
+    const onUp = () => setIsResizingStage(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [isResizingStage, onResizeStackedHeight]);
+
+  // Live Frame, Logo & Crisp QR Overlay geometry (un-mirrored so QR & text stay scannable!)
+  const overlayGeometry = useMemo(() => {
+    if (!viewportBox || !liveGradeEnabled) return null;
+    const cw = viewportBox.width;
+    const ch = viewportBox.height;
+    const shorter = Math.min(cw, ch);
+    const isLandscape = streamDims.w >= streamDims.h;
+
+    const framePreview = overlayConfig.enableFrame
+      ? isLandscape
+        ? overlayAssets.landscapeFrame ?? overlayAssets.portraitFrame
+        : overlayAssets.portraitFrame ?? overlayAssets.landscapeFrame
+      : null;
+
+    let logoBox: {
+      dataUrl: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      opacity: number;
+    } | null = null;
+    if (overlayConfig.enableLogo && overlayAssets.logo) {
+      const targetMax = Math.max(
+        6,
+        Math.round(shorter * (overlayConfig.logoScalePct / 100))
+      );
+      const lw = Math.max(1, overlayAssets.logo.width);
+      const lh = Math.max(1, overlayAssets.logo.height);
+      const w =
+        lw >= lh ? targetMax : Math.max(1, Math.round(targetMax * (lw / lh)));
+      const h =
+        lw >= lh ? Math.max(1, Math.round(targetMax * (lh / lw))) : targetMax;
+      const { x, y } = computeAnchorPos(
+        cw,
+        ch,
+        w,
+        h,
+        overlayConfig.logoAnchor,
+        overlayConfig.logoMarginPct
+      );
+      logoBox = {
+        dataUrl: overlayAssets.logo.dataUrl,
+        x,
+        y,
+        w,
+        h,
+        opacity: Math.min(1, Math.max(0.1, overlayConfig.logoOpacityPct / 100)),
+      };
+    }
+
+    let qrBox: { dataUrl: string; x: number; y: number; size: number } | null =
+      null;
+    if (overlayConfig.enableQr && overlayAssets.qrPreview) {
+      const size = Math.max(
+        14,
+        Math.round(shorter * (overlayConfig.qrSizePct / 100))
+      );
+      let x = 0;
+      let y = 0;
+      if (overlayConfig.qrPlacement === "anchor") {
+        const pos = computeAnchorPos(
+          cw,
+          ch,
+          size,
+          size,
+          overlayConfig.qrAnchor,
+          overlayConfig.qrMarginPct
+        );
+        x = pos.x;
+        y = pos.y;
+      } else {
+        const xy =
+          !isLandscape && overlayConfig.qrSeparatePortraitXy
+            ? overlayConfig.qrPortraitXyPct
+            : overlayConfig.qrLandscapeXyPct;
+        x = Math.round((xy[0] / 100) * Math.max(0, cw - size));
+        y = Math.round((xy[1] / 100) * Math.max(0, ch - size));
+      }
+      qrBox = {
+        dataUrl: overlayAssets.qrPreview.dataUrl,
+        x,
+        y,
+        size,
+      };
+    }
+
+    if (!framePreview && !logoBox && !qrBox) return null;
+    return { framePreview, logoBox, qrBox };
+  }, [viewportBox, liveGradeEnabled, streamDims, overlayConfig, overlayAssets]);
+
+  const fillAvailableSpace = isWideLayout || isExpanded;
+
+  return (
+    <section
+      className={`bg-[#121212] flex flex-col min-w-0 ${
+        fillAvailableSpace
+          ? "flex-1 min-h-0 h-full"
+          : "border-b border-[#333333] shrink-0"
+      }`}
+    >
+      <div
+        ref={stageRef}
+        style={
+          fillAvailableSpace ? undefined : { height: `${stackedHeight}px` }
+        }
+        className={`relative flex items-center justify-center w-full p-2 overflow-hidden select-none ${
+          fillAvailableSpace ? "flex-1 min-h-0" : ""
+        }`}
+      >
+        {/* Underlying HTML5 <video> element (shown directly when Clean Feed is selected, hidden texture source when Live Grade is ON) */}
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          style={
+            viewportBox
+              ? {
+                  width: `${viewportBox.width}px`,
+                  height: `${viewportBox.height}px`,
+                  transform: mirror ? "scaleX(-1)" : undefined,
+                }
+              : undefined
+          }
+          className={`shadow-[0_6px_24px_rgba(0,0,0,0.6)] bg-black ${
+            !connecting && !streamError && !liveGradeEnabled
+              ? "block"
+              : "hidden"
+          }`}
+        />
+
+        {/* Real-time 60 FPS WebGL2 3D LUT Graded Feed Canvas */}
+        <canvas
+          ref={canvasRef}
+          style={
+            viewportBox
+              ? {
+                  width: `${viewportBox.width}px`,
+                  height: `${viewportBox.height}px`,
+                }
+              : undefined
+          }
+          onPointerDown={(e) => {
+            if (!liveGradeEnabled || connecting || streamError) return;
+            setIsDraggingSplit(true);
+            updateSplitFromClientX(e.clientX);
+          }}
+          className={`cursor-ew-resize shadow-[0_6px_24px_rgba(0,0,0,0.6)] bg-black ${
+            !connecting && !streamError && liveGradeEnabled ? "block" : "hidden"
+          }`}
+        />
+
+        {/* Post-LUT PNG Frame, Logo & Crisp QR Live Preview (un-mirrored, clipped to 'After' side) */}
+        {!connecting &&
+          !streamError &&
+          liveGradeEnabled &&
+          viewportBox &&
+          overlayGeometry && (
+            <div
+              style={{
+                left: `${viewportBox.left}px`,
+                top: `${viewportBox.top}px`,
+                width: `${viewportBox.width}px`,
+                height: `${viewportBox.height}px`,
+                clipPath: holdBefore
+                  ? "inset(0 100% 0 0)"
+                  : `inset(0 0 0 ${(splitPos * 100).toFixed(2)}%)`,
+              }}
+              className="absolute pointer-events-none overflow-hidden"
+            >
+              {overlayGeometry.framePreview && (
+                <img
+                  src={overlayGeometry.framePreview.dataUrl}
+                  alt="Live Frame"
+                  className="absolute inset-0 w-full h-full object-fill"
+                />
+              )}
+              {overlayGeometry.logoBox && (
+                <img
+                  src={overlayGeometry.logoBox.dataUrl}
+                  alt="Live Logo"
+                  style={{
+                    left: `${overlayGeometry.logoBox.x}px`,
+                    top: `${overlayGeometry.logoBox.y}px`,
+                    width: `${overlayGeometry.logoBox.w}px`,
+                    height: `${overlayGeometry.logoBox.h}px`,
+                    opacity: overlayGeometry.logoBox.opacity,
+                  }}
+                  className="absolute object-contain"
+                />
+              )}
+              {overlayGeometry.qrBox && (
+                <img
+                  src={overlayGeometry.qrBox.dataUrl}
+                  alt="Live QR"
+                  style={{
+                    left: `${overlayGeometry.qrBox.x}px`,
+                    top: `${overlayGeometry.qrBox.y}px`,
+                    width: `${overlayGeometry.qrBox.size}px`,
+                    height: `${overlayGeometry.qrBox.size}px`,
+                    imageRendering: "pixelated",
+                  }}
+                  className="absolute block"
+                />
+              )}
+            </div>
+          )}
+
+        {/* Rule-of-Thirds 3x3 Composition Grid Overlay */}
+        {!connecting && !streamError && showGrid && viewportBox && (
+          <div
+            style={{
+              left: `${viewportBox.left}px`,
+              top: `${viewportBox.top}px`,
+              width: `${viewportBox.width}px`,
+              height: `${viewportBox.height}px`,
+            }}
+            className="absolute pointer-events-none"
+          >
+            <div className="absolute inset-y-0 left-1/3 w-px bg-white/30" />
+            <div className="absolute inset-y-0 left-2/3 w-px bg-white/30" />
+            <div className="absolute inset-x-0 top-1/3 h-px bg-white/30" />
+            <div className="absolute inset-x-0 top-2/3 h-px bg-white/30" />
+          </div>
+        )}
+
+        {/* Draggable Before/After Split Divider when Live Grade is active */}
+        {!connecting &&
+          !streamError &&
+          liveGradeEnabled &&
+          viewportBox &&
+          !holdBefore && (
+            <div
+              style={{
+                left: `${viewportBox.left + viewportBox.width * splitPos}px`,
+                top: `${viewportBox.top}px`,
+                height: `${viewportBox.height}px`,
+              }}
+              className="absolute w-px bg-white/75 pointer-events-none shadow-[0_0_4px_rgba(0,0,0,0.85)]"
+            >
+              <div className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#181818]/90 border border-white/80 flex items-center justify-center text-white shadow-md">
+                <MoveHorizontal className="w-3 h-3" />
+              </div>
+            </div>
+          )}
+
+        {/* Connecting State */}
+        {connecting && !streamError && (
+          <div className="flex flex-col items-center justify-center gap-2 text-center p-4">
+            <RefreshCw className="w-5 h-5 text-[#6cb2ff] animate-spin" />
+            <p className="text-[12px] font-medium text-[#e6e6e6]">
+              Connecting to {selection.deviceLabel}...
+            </p>
+          </div>
+        )}
+
+        {/* Actionable Error State (Camera locked, permission denied, or unplugged) */}
+        {streamError && (
+          <div className="max-w-[360px] bg-[#24191a] border border-[#612d31] rounded-md p-3.5 text-center space-y-2.5">
+            <div className="flex items-center justify-center gap-1.5 text-[#ff9ea3] font-semibold text-[12px]">
+              <AlertTriangle className="w-4 h-4 text-[#e34850] shrink-0" />
+              <span>Camera Feed Unavailable</span>
+            </div>
+            <p className="text-[11px] text-[#e0c4c6] leading-relaxed">
+              {streamError}
+            </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="flex items-center gap-1 px-3 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[11px] font-medium cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDisconnect}
+                className="px-3 py-1 rounded bg-[#2e2e2e] hover:bg-[#3a3a3a] border border-[#454545] text-[#dcdcdc] text-[11px] cursor-pointer"
+              >
+                Switch Camera
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Live Top Controls Bar */}
+        {!connecting && !streamError && (
+          <>
+            {/* Live Status Pill */}
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/90 border border-[#383838] text-[10.5px] text-[#ebebeb] max-w-[52%] pointer-events-none">
+              <span className="w-2 h-2 rounded-full bg-[#e34850] animate-pulse shrink-0" />
+              <span className="font-semibold text-[#ff8b90] shrink-0">
+                LIVE
+              </span>
+              <span className="truncate">{selection.deviceLabel}</span>
+              <span className="text-[#9e9e9e] tabular-nums shrink-0">
+                {streamDims.w}×{streamDims.h}
+              </span>
+            </div>
+
+            {/* Live View Helper Buttons */}
+            <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setLiveGradeEnabled((v) => !v)}
+                title="Toggle between Clean Camera Feed and Real-Time WebGL2 3D LUT + Frame/QR Preview"
+                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
+                  liveGradeEnabled
+                    ? "bg-[#2680eb] border-[#3892ff] text-white font-medium"
+                    : "bg-[#141414]/90 border-[#3a3a3a] text-[#cccccc] hover:border-[#575757]"
+                }`}
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>{liveGradeEnabled ? "Live Grade ON" : "Clean Feed"}</span>
+              </button>
+
+              {liveGradeEnabled && (
+                <button
+                  type="button"
+                  onPointerDown={() => setHoldBefore(true)}
+                  onPointerUp={() => setHoldBefore(false)}
+                  onPointerLeave={() => setHoldBefore(false)}
+                  title="Hold to view clean ungraded camera signal"
+                  className={`p-1 rounded border cursor-pointer ${
+                    holdBefore
+                      ? "bg-[#2680eb] border-[#3892ff] text-white"
+                      : "bg-[#141414]/90 border-[#3a3a3a] text-[#d2d2d2]"
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMirror((m) => !m)}
+                title="Mirror camera feed horizontally (keeps Frame, Logo & QR un-mirrored)"
+                className={`p-1 rounded border cursor-pointer ${
+                  mirror
+                    ? "bg-[#2680eb]/30 border-[#2680eb] text-[#7cc0ff]"
+                    : "bg-[#141414]/90 border-[#3a3a3a] text-[#d2d2d2]"
+                }`}
+              >
+                <FlipHorizontal2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowGrid((g) => !g)}
+                title="Toggle Rule-of-Thirds composition grid"
+                className={`p-1 rounded border cursor-pointer ${
+                  showGrid
+                    ? "bg-[#2680eb]/30 border-[#2680eb] text-[#7cc0ff]"
+                    : "bg-[#141414]/90 border-[#3a3a3a] text-[#d2d2d2]"
+                }`}
+              >
+                <Grid3x3 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onDisconnect}
+                title="Disconnect & release camera hardware"
+                className="p-1 rounded bg-[#2d1a1c]/90 hover:bg-[#4a2226] border border-[#612d31] text-[#ff9ea3] cursor-pointer"
+              >
+                <PowerOff className="w-3.5 h-3.5" />
+              </button>
+
+              {!isWideLayout && (
+                <button
+                  type="button"
+                  onClick={onToggleExpand}
+                  title={
+                    isExpanded
+                      ? "Restore controls below feed"
+                      : "Expand live camera feed"
+                  }
+                  className="p-1 rounded bg-[#141414]/90 border border-[#3a3a3a] text-[#d2d2d2] cursor-pointer"
+                >
+                  {isExpanded ? (
+                    <Minimize2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Bottom Shutter & Re-Analyze Action Bar */}
+            <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
+              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#b4b4b4] border border-[#2f2f2f]">
+                {liveGradeEnabled ? "Before" : "Clean Stream"}
+              </span>
+
+              <div className="flex items-center gap-1.5 pointer-events-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const proxyUrl = grabFrameDataUrl(960, false);
+                    if (proxyUrl) {
+                      onAnalyzeSceneFrame(
+                        proxyUrl,
+                        `${selection.deviceLabel} (Live)`
+                      );
+                    }
+                  }}
+                  title="Re-analyze current camera lighting for Adaptive Auto-Grade & Histogram"
+                  className="px-2 py-1 rounded bg-[#181818]/92 hover:bg-[#282828] border border-[#3e3e3e] text-[10.5px] text-[#d6d6d6] cursor-pointer shadow-md"
+                >
+                  Analyze Lighting
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyCapturing}
+                  onClick={() => {
+                    const fullUrl = grabFrameDataUrl(undefined, true);
+                    if (fullUrl) onCaptureSnapshot(fullUrl);
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#e34850] hover:bg-[#f2555d] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer shadow-lg transition-transform active:scale-95"
+                >
+                  <Aperture className="w-4 h-4" />
+                  <span>
+                    {busyCapturing ? "Capturing..." : "Capture Snapshot"}
+                  </span>
+                </button>
+              </div>
+
+              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#75b8ff] border border-[#2f2f2f] font-medium">
+                {liveGradeEnabled
+                  ? previewLut?.gradeTitle ?? "Live LUT"
+                  : `${streamDims.w}p`}
+              </span>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Live Snapshots & Tethered Shots Filmstrip */}
+      {liveFilmstrip.length > 0 && (
+        <div className="px-2.5 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-[#a8a8a8]">
+            <span className="font-medium text-[#d4d4d4]">
+              Captured Snapshots ({liveFilmstrip.length})
+            </span>
+            <span>Click shot to inspect still · Printer icon to print</span>
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {liveFilmstrip.map((shot) => {
+              const selected = activeLiveShotIndex === shot.shotIndex;
+              return (
+                <div
+                  key={`${shot.shotIndex}-${shot.sourcePath}`}
+                  className={`relative group shrink-0 w-[84px] h-[60px] rounded overflow-hidden border bg-[#111111] ${
+                    selected
+                      ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                      : "border-[#363636] hover:border-[#555555]"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectLiveShot(shot)}
+                    title={`#${shot.shotIndex} ${shot.fileName} — click to inspect still`}
+                    className="w-full h-full block cursor-pointer"
+                  >
+                    <img
+                      src={shot.thumbDataUrl}
+                      alt={shot.fileName}
+                      className="w-full h-full object-cover block"
+                    />
+                  </button>
+                  <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
+                    #{String(shot.shotIndex).padStart(3, "0")}
+                  </span>
+                  {shot.status === "saved" ? (
+                    <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-xs bg-[#1e4735]/90 text-[#89f0c2] text-[8px] flex items-center gap-0.5 pointer-events-none">
+                      <Check className="w-2.5 h-2.5" />
+                      {shot.printed ? "PRT" : "OK"}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSaveLiveShot(shot);
+                      }}
+                      className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[8.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                    >
+                      <Save className="w-2.5 h-2.5" />
+                      <span>Save</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onQuickPrintLiveShot(shot);
+                    }}
+                    title={`Print #${shot.shotIndex}`}
+                    className="absolute top-0.5 right-0.5 p-1 rounded bg-black/80 hover:bg-[#2680eb] text-[#e6e6e6] hover:text-white cursor-pointer"
+                  >
+                    <Printer className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {!isWideLayout && !isExpanded && (
+        <div
+          onPointerDown={(e) => {
+            e.preventDefault();
+            setIsResizingStage(true);
+          }}
+          title="Drag vertically to resize live camera stage"
+          className="h-2.5 bg-[#1c1c1c] hover:bg-[#2a2a2a] border-t border-[#2c2c2c] flex items-center justify-center cursor-ns-resize shrink-0 text-[#757575] hover:text-[#bdbdbd]"
+        >
+          <GripHorizontal className="w-3.5 h-3" />
+        </div>
+      )}
+    </section>
+  );
+};

@@ -1,0 +1,161 @@
+use crate::camera_watcher::LiveWatcherHandle;
+use crate::tether::TetherSessionHandle;
+use crate::color_engine::adaptive::AiVisionRefinement;
+use crate::color_engine::analyzer::ImageDiagnostics;
+use crate::color_engine::reference_match::ReferenceStats;
+use crate::color_engine::RgbF32Image;
+use crate::photoshop_bridge::ExportedProxyInfo;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub gemini_api_key: String,
+    pub raw_concurrency: usize,
+    pub include_native_ps_layers: bool,
+    pub last_live_watch_dir: String,
+    pub last_live_output_dir: String,
+    pub last_printer_name: String,
+    pub last_paper_size: String,
+    pub last_camera_label: String,
+    pub last_camera_resolution: String,
+    pub last_tether_camera_id: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self {
+            gemini_api_key: String::new(),
+            raw_concurrency: (cpus / 2).clamp(2, 8),
+            include_native_ps_layers: false,
+            last_live_watch_dir: String::new(),
+            last_live_output_dir: String::new(),
+            last_printer_name: String::new(),
+            last_paper_size: "4x6".to_string(),
+            last_camera_label: String::new(),
+            last_camera_resolution: "auto".to_string(),
+            last_tether_camera_id: String::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load_from_dir(app_data_dir: &Path) -> Self {
+        let path = app_data_dir.join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save_to_dir(&self, app_data_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(app_data_dir)
+            .map_err(|e| format!("Failed creating app data directory: {e}"))?;
+        let path = app_data_dir.join("settings.json");
+        let raw = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed serializing settings: {e}"))?;
+        std::fs::write(path, raw).map_err(|e| format!("Failed writing settings.json: {e}"))
+    }
+}
+
+#[derive(Clone)]
+pub struct CachedTargetImage {
+    pub source_label: String,
+    pub source_path: Option<String>,
+    pub source_is_ps: bool,
+    pub source_is_raw: bool,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub proxy_f32: RgbF32Image,
+    pub proxy_jpeg_bytes: Vec<u8>,
+    pub proxy_data_url: String,
+    pub diagnostics: ImageDiagnostics,
+    pub target_stats: ReferenceStats,
+    pub ps_doc_info: Option<ExportedProxyInfo>,
+}
+
+#[derive(Clone)]
+pub struct CachedReference {
+    pub name: String,
+    pub thumb_data_url: String,
+    pub thumb_jpeg_bytes: Vec<u8>,
+    pub stats: Arc<ReferenceStats>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLookRecord {
+    pub id: String,
+    pub name: String,
+    pub thumb_data_url: String,
+    pub stats: ReferenceStats,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedLookMeta {
+    pub id: String,
+    pub name: String,
+    pub thumb_data_url: String,
+    pub palette: Vec<crate::color_engine::analyzer::PaletteSwatch>,
+    pub luma_curve_preview: Vec<f32>,
+}
+
+pub struct AppState {
+    pub active_image: Mutex<Option<CachedTargetImage>>,
+    pub active_reference: Mutex<Option<CachedReference>>,
+    pub ai_refinement: Mutex<Option<AiVisionRefinement>>,
+    pub batch_cancel_flag: Mutex<Arc<AtomicBool>>,
+    pub live_watcher: Mutex<Option<LiveWatcherHandle>>,
+    pub tether_session: Mutex<Option<TetherSessionHandle>>,
+    pub settings: Mutex<AppSettings>,
+}
+
+impl AppState {
+    pub fn new(initial_settings: AppSettings) -> Self {
+        Self {
+            active_image: Mutex::new(None),
+            active_reference: Mutex::new(None),
+            ai_refinement: Mutex::new(None),
+            batch_cancel_flag: Mutex::new(Arc::new(AtomicBool::new(false))),
+            live_watcher: Mutex::new(None),
+            tether_session: Mutex::new(None),
+            settings: Mutex::new(initial_settings),
+        }
+    }
+}
+
+pub fn saved_looks_dir(app_data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = app_data_dir.join("saved_looks");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating saved_looks directory: {e}"))?;
+    Ok(dir)
+}
+
+pub fn overlay_presets_dir(app_data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = app_data_dir.join("overlay_presets");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating overlay_presets directory: {e}"))?;
+    Ok(dir)
+}
+
+pub fn luts_output_dir(app_data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = app_data_dir.join("luts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating luts directory: {e}"))?;
+    Ok(dir)
+}
+
+pub fn temp_print_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("chromabridge_print_spool");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating print spool directory: {e}"))?;
+    Ok(dir)
+}

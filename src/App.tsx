@@ -1,0 +1,1692 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Download, ImageDown, Layers, RefreshCw } from "lucide-react";
+import { chromaApi } from "./lib/tauriClient";
+import { TopToolbar } from "./components/TopToolbar";
+import { LutPreviewCanvas } from "./components/LutPreviewCanvas";
+import { CameraFeedView } from "./components/CameraFeedView";
+import { TetherLiveView } from "./components/TetherLiveView";
+import { DiagnosticsStrip } from "./components/DiagnosticsStrip";
+import { AdaptiveTab } from "./components/AdaptiveTab";
+import { ReferenceTab } from "./components/ReferenceTab";
+import { BatchTab } from "./components/BatchTab";
+import { LiveCaptureTab } from "./components/LiveCaptureTab";
+import { OverlayPanel } from "./components/OverlayPanel";
+import { FineTunePanel } from "./components/FineTunePanel";
+import { PrintModal } from "./components/PrintModal";
+import { SettingsModal } from "./components/SettingsModal";
+import {
+  DEFAULT_FINE_TUNE,
+  DEFAULT_OVERLAY_CONFIG,
+  type AdaptiveProposal,
+  type AdaptiveStyle,
+  type AiVisionRefinement,
+  type AppSettings,
+  type CameraResolutionPreset,
+  type FineTuneParams,
+  type GradeSpec,
+  type LiveCaptureDynamicSettings,
+  type LiveCaptureStatus,
+  type LiveExportFormat,
+  type LiveFeedSelectionConfig,
+  type LiveFilmstripItem,
+  type LiveProcessingBehavior,
+  type LoadedImagePayload,
+  type OverlayConfig,
+  type OverlayPresetMeta,
+  type OverlayVisualAssets,
+  type PhotoshopStatus,
+  type PreviewLutPayload,
+  type PrintJobConfig,
+  type ReferenceAnalysisPayload,
+  type SavedLookMeta,
+  type TetherCameraInfo,
+  type TetherSessionStatus,
+  type WorkspaceTab,
+} from "./types/chroma";
+
+function generateCalibrationChartDataUrl(): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = 720;
+  canvas.height = 460;
+  const ctx = canvas.getContext("2d")!;
+
+  const sky = ctx.createLinearGradient(0, 0, 720, 320);
+  sky.addColorStop(0, "#1c3b5e");
+  sky.addColorStop(0.55, "#4a6378");
+  sky.addColorStop(1, "#c98557");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, 720, 340);
+
+  const skins = [
+    "#f4d5c3",
+    "#e7b89c",
+    "#d29973",
+    "#b07451",
+    "#7e4c32",
+    "#4d2d1e",
+  ];
+  skins.forEach((hex, idx) => {
+    ctx.fillStyle = hex;
+    ctx.beginPath();
+    ctx.roundRect(36 + idx * 110, 56, 94, 138, 12);
+    ctx.fill();
+  });
+
+  const cinemaSwatches = [
+    "#c93b2b",
+    "#e08a1e",
+    "#d8c53b",
+    "#3d8c52",
+    "#237a8c",
+    "#2c55a8",
+    "#734199",
+    "#b54a78",
+  ];
+  cinemaSwatches.forEach((hex, idx) => {
+    ctx.fillStyle = hex;
+    ctx.fillRect(36 + idx * 82, 224, 72, 74);
+  });
+
+  const gray = ctx.createLinearGradient(36, 0, 684, 0);
+  gray.addColorStop(0, "#050505");
+  gray.addColorStop(0.5, "#777777");
+  gray.addColorStop(1, "#fafafa");
+  ctx.fillStyle = gray;
+  ctx.fillRect(36, 332, 648, 88);
+
+  return canvas.toDataURL("image/jpeg", 0.94);
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result));
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+export const App: React.FC = () => {
+  const [psStatus, setPsStatus] = useState<PhotoshopStatus>({
+    running: false,
+    version: null,
+    appName: null,
+    hasDocument: false,
+    docName: null,
+    width: null,
+    height: null,
+    colorMode: null,
+    bitDepth: null,
+    isSaved: null,
+  });
+
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("adaptive");
+  const [isWideLayout, setIsWideLayout] = useState<boolean>(
+    () => window.innerWidth >= 820
+  );
+  const [stackedPreviewHeight, setStackedPreviewHeight] = useState<number>(320);
+  const [isPreviewExpanded, setIsPreviewExpanded] = useState<boolean>(false);
+
+  const [loadedImage, setLoadedImage] = useState<LoadedImagePayload | null>(
+    null
+  );
+  const [localSourcePath, setLocalSourcePath] = useState<string | null>(null);
+  const [proposals, setProposals] = useState<AdaptiveProposal[]>([]);
+  const [aiRefinement, setAiRefinement] = useState<AiVisionRefinement | null>(
+    null
+  );
+
+  // Mode A state
+  const [adaptiveStyle, setAdaptiveStyle] =
+    useState<AdaptiveStyle>("auto_balance");
+  const [adaptiveSkinProt, setAdaptiveSkinProt] = useState<number>(70);
+
+  // Mode B state
+  const [reference, setReference] = useState<ReferenceAnalysisPayload | null>(
+    null
+  );
+  const [savedLooks, setSavedLooks] = useState<SavedLookMeta[]>([]);
+  const [refColorMatch, setRefColorMatch] = useState<number>(85);
+  const [refToneMatch, setRefToneMatch] = useState<number>(55);
+  const [refSkinProt, setRefSkinProt] = useState<number>(75);
+
+  // Shared preview LUT & real-time WebGL2 fine-tune sliders
+  const [previewLut, setPreviewLut] = useState<PreviewLutPayload | null>(null);
+  const [fineTune, setFineTune] = useState<FineTuneParams>(DEFAULT_FINE_TUNE);
+
+  // Feature 2: Custom PNG Frame, Logo & Dynamic QR Overlay State
+  const [overlayOpen, setOverlayOpen] = useState<boolean>(false);
+  const [overlayConfig, setOverlayConfig] = useState<OverlayConfig>(
+    DEFAULT_OVERLAY_CONFIG
+  );
+  const [overlayAssets, setOverlayAssets] = useState<OverlayVisualAssets>({
+    landscapeFrame: null,
+    portraitFrame: null,
+    logo: null,
+    qrPreview: null,
+  });
+  const [overlayPresets, setOverlayPresets] = useState<OverlayPresetMeta[]>([]);
+
+  // Feature 1 & 4: Direct USB PTP Tethering, UVC Camera Feed & Hot-Folder Auto-Import State
+  const [tetherSession, setTetherSession] = useState<TetherSessionStatus>({
+    connected: false,
+    cameraId: null,
+    cameraModel: null,
+    vendor: null,
+    outputDir: null,
+    liveViewStreaming: false,
+    supportsLiveView: false,
+    shotsCaptured: 0,
+  });
+  const [busyConnectingTether, setBusyConnectingTether] =
+    useState<boolean>(false);
+  const [busyTriggeringShutter, setBusyTriggeringShutter] =
+    useState<boolean>(false);
+
+  const [activeFeedSelection, setActiveFeedSelection] =
+    useState<LiveFeedSelectionConfig | null>(null);
+  const [inspectingStillWhileLive, setInspectingStillWhileLive] =
+    useState<boolean>(false);
+  const [snapshotCounter, setSnapshotCounter] = useState<number>(0);
+  const [busyCapturingSnapshot, setBusyCapturingSnapshot] =
+    useState<boolean>(false);
+
+  const [liveStatus, setLiveStatus] = useState<LiveCaptureStatus>({
+    running: false,
+    paused: false,
+    watchDir: null,
+    outputDir: null,
+    shotsCaptured: 0,
+  });
+  const [liveWatchDir, setLiveWatchDir] = useState<string>("");
+  const [liveOutputDir, setLiveOutputDir] = useState<string>("");
+  const [liveGradeMode, setLiveGradeMode] = useState<"adaptive" | "reference">(
+    "adaptive"
+  );
+  const [liveBehavior, setLiveBehavior] =
+    useState<LiveProcessingBehavior>("auto_grade_and_save");
+  const [liveExportFormat, setLiveExportFormat] =
+    useState<LiveExportFormat>("jpeg");
+  const [liveJpegQuality, setLiveJpegQuality] = useState<number>(95);
+  const [liveAutoPrint, setLiveAutoPrint] = useState<boolean>(false);
+  const [liveAutoPrintJob, setLiveAutoPrintJob] = useState<PrintJobConfig>({
+    printerName: "",
+    paperSize: "4x6",
+    fitMode: "fill_borderless",
+    orientation: "auto",
+    copies: 1,
+  });
+  const [detectingFileName, setDetectingFileName] = useState<string | null>(
+    null
+  );
+  const [liveFilmstrip, setLiveFilmstrip] = useState<LiveFilmstripItem[]>([]);
+  const [activeLiveShotIndex, setActiveLiveShotIndex] = useState<number | null>(
+    null
+  );
+  const [busySavingLiveShot, setBusySavingLiveShot] = useState<boolean>(false);
+
+  // Feature 3: Direct Print Modal Target
+  const [printModalTarget, setPrintModalTarget] = useState<{
+    open: boolean;
+    label: string;
+    alreadyRenderedPath: string | null;
+    sourcePath: string | null;
+  }>({
+    open: false,
+    label: "",
+    alreadyRenderedPath: null,
+    sourcePath: null,
+  });
+
+  // Settings & transient UI states
+  const [settings, setSettings] = useState<AppSettings>({
+    geminiApiKey: "",
+    rawConcurrency: 2,
+    includeNativePsLayers: false,
+    lastLiveWatchDir: "",
+    lastLiveOutputDir: "",
+    lastPrinterName: "",
+    lastPaperSize: "4x6",
+    lastCameraLabel: "",
+    lastCameraResolution: "auto",
+    lastTetherCameraId: "",
+  });
+  const [showSettings, setShowSettings] = useState(false);
+  const [busyGrabbing, setBusyGrabbing] = useState(false);
+  const [busyApplying, setBusyApplying] = useState(false);
+  const [busyAi, setBusyAi] = useState(false);
+  const [isDragHovering, setIsDragHovering] = useState(false);
+  const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(
+    null
+  );
+
+  const showToast = useCallback((text: string, isError = false) => {
+    setToast({ text, isError });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4400);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const refreshPhotoshopStatus = useCallback(async () => {
+    try {
+      const st = await chromaApi.checkPhotoshopStatus();
+      setPsStatus(st);
+    } catch {
+      // Standalone mode
+    }
+  }, []);
+
+  // Boot: load settings, saved looks, overlay presets, live status, and PS status
+  useEffect(() => {
+    chromaApi
+      .getAppSettings()
+      .then((s) => {
+        setSettings(s);
+        if (s.lastLiveWatchDir) setLiveWatchDir(s.lastLiveWatchDir);
+        if (s.lastLiveOutputDir) setLiveOutputDir(s.lastLiveOutputDir);
+        if (s.lastPrinterName) {
+          setLiveAutoPrintJob((prev) => ({
+            ...prev,
+            printerName: s.lastPrinterName,
+          }));
+        }
+      })
+      .catch(() => {});
+    chromaApi.listSavedLooks().then(setSavedLooks).catch(() => {});
+    chromaApi.listOverlayPresets().then(setOverlayPresets).catch(() => {});
+    chromaApi.getLiveCaptureStatus().then(setLiveStatus).catch(() => {});
+    chromaApi.getTetherSessionStatus().then(setTetherSession).catch(() => {});
+    refreshPhotoshopStatus();
+  }, [refreshPhotoshopStatus]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 820px)");
+    const update = () => setIsWideLayout(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  // Load PNG data-URL previews whenever landscape/portrait frame or logo paths change
+  useEffect(() => {
+    let cancelled = false;
+    const syncSlot = async (
+      path: string | null,
+      key: "landscapeFrame" | "portraitFrame" | "logo"
+    ) => {
+      if (!path) {
+        setOverlayAssets((prev) => ({ ...prev, [key]: null }));
+        return;
+      }
+      try {
+        const asset = await chromaApi.loadOverlayAssetPreview(path);
+        if (!cancelled) {
+          setOverlayAssets((prev) => ({ ...prev, [key]: asset }));
+        }
+      } catch (err) {
+        if (!cancelled) showToast(String(err), true);
+      }
+    };
+    syncSlot(overlayConfig.landscapeFramePath, "landscapeFrame");
+    syncSlot(overlayConfig.portraitFramePath, "portraitFrame");
+    syncSlot(overlayConfig.logoPath, "logo");
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    overlayConfig.landscapeFramePath,
+    overlayConfig.portraitFramePath,
+    overlayConfig.logoPath,
+    showToast,
+  ]);
+
+  // Generate crisp QR preview in Rust whenever QR settings or active filename/shotIndex change
+  useEffect(() => {
+    if (!overlayConfig.enableQr || !overlayConfig.qrUrlTemplate.trim()) {
+      setOverlayAssets((prev) => ({ ...prev, qrPreview: null }));
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      const sampleName = loadedImage?.sourceLabel || "DSC_0001.JPG";
+      const shotNum = activeLiveShotIndex ?? 1;
+      chromaApi
+        .generateQrPreview({
+          urlTemplate: overlayConfig.qrUrlTemplate,
+          sampleFileName: sampleName,
+          shotIndex: shotNum,
+          sizePct: overlayConfig.qrSizePct,
+          fgHex: overlayConfig.qrFgHex,
+          bgHex: overlayConfig.qrBgHex,
+          quietModules: overlayConfig.qrQuietModules,
+          roundedCard: overlayConfig.qrRoundedCard,
+          ecLevel: overlayConfig.qrEcLevel,
+        })
+        .then((qr) => {
+          if (!cancelled) {
+            setOverlayAssets((prev) => ({ ...prev, qrPreview: qr }));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setOverlayAssets((prev) => ({ ...prev, qrPreview: null }));
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    overlayConfig.enableQr,
+    overlayConfig.qrUrlTemplate,
+    overlayConfig.qrSizePct,
+    overlayConfig.qrFgHex,
+    overlayConfig.qrBgHex,
+    overlayConfig.qrQuietModules,
+    overlayConfig.qrRoundedCard,
+    overlayConfig.qrEcLevel,
+    loadedImage?.sourceLabel,
+    activeLiveShotIndex,
+  ]);
+
+  // Active GradeSpec used by preview, .cube export, Live Capture, Print, and Apply to Photoshop
+  const activeGradeSpec: GradeSpec = useMemo(() => {
+    const wantRef =
+      activeTab === "reference" ||
+      (activeTab === "live" && liveGradeMode === "reference");
+    if (wantRef && reference) {
+      return {
+        mode: "reference",
+        colorMatch: refColorMatch,
+        toneMatch: refToneMatch,
+        skinProtection: refSkinProt,
+      };
+    }
+    return {
+      mode: "adaptive",
+      style: adaptiveStyle,
+      skinProtection: adaptiveSkinProt,
+    };
+  }, [
+    activeTab,
+    liveGradeMode,
+    reference,
+    refColorMatch,
+    refToneMatch,
+    refSkinProt,
+    adaptiveStyle,
+    adaptiveSkinProt,
+  ]);
+
+  // Live Capture dynamic settings bundle
+  const currentLiveDynamicSettings: LiveCaptureDynamicSettings = useMemo(
+    () => ({
+      grade: activeGradeSpec,
+      fineTune,
+      overlay: overlayConfig,
+      behavior: liveBehavior,
+      exportFormat: liveExportFormat,
+      jpegQuality: liveJpegQuality,
+      autoPrint: liveAutoPrint,
+      printConfig: liveAutoPrint ? liveAutoPrintJob : null,
+    }),
+    [
+      activeGradeSpec,
+      fineTune,
+      overlayConfig,
+      liveBehavior,
+      liveExportFormat,
+      liveJpegQuality,
+      liveAutoPrint,
+      liveAutoPrintJob,
+    ]
+  );
+
+  // Sync dynamic settings live to active background camera watcher & USB PTP tether session whenever tweaked
+  useEffect(() => {
+    if (!liveStatus.running && !tetherSession.connected) return;
+    chromaApi
+      .updateLiveCaptureSettings(currentLiveDynamicSettings)
+      .catch(() => {});
+  }, [liveStatus.running, tetherSession.connected, currentLiveDynamicSettings]);
+
+  // Subscribe to Live Camera Watcher & USB Tether Tauri events (StrictMode-safe cleanup)
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const track = (p: Promise<() => void>) => {
+      p.then((u) => {
+        if (disposed) {
+          u();
+        } else {
+          unlisteners.push(u);
+        }
+      }).catch(() => {});
+    };
+
+    track(
+      chromaApi.onCameraPhotoDetected((ev) => {
+        setDetectingFileName(ev.fileName);
+      })
+    );
+
+    track(
+      chromaApi.onCameraPhotoLoaded((ev) => {
+        setDetectingFileName(null);
+        setLoadedImage(ev.imagePayload);
+        setLocalSourcePath(ev.sourcePath);
+        setProposals(ev.imagePayload.proposals);
+        setAiRefinement(null);
+        setActiveLiveShotIndex(ev.shotIndex);
+
+        setLiveStatus((prev) => ({
+          ...prev,
+          shotsCaptured: Math.max(prev.shotsCaptured, ev.shotIndex),
+        }));
+        setTetherSession((prev) =>
+          prev.connected
+            ? {
+                ...prev,
+                shotsCaptured: Math.max(prev.shotsCaptured, ev.shotIndex),
+              }
+            : prev
+        );
+        // If PreviewFirst mode is active during USB tether, switch to still inspection so user can tweak & click Save
+        if (!ev.autoSaveQueued) {
+          setInspectingStillWhileLive(true);
+        }
+
+        const item: LiveFilmstripItem = {
+          shotIndex: ev.shotIndex,
+          sourcePath: ev.sourcePath,
+          fileName: ev.fileName,
+          isRaw: ev.isRaw,
+          thumbDataUrl: ev.thumbDataUrl,
+          imagePayload: ev.imagePayload,
+          status: ev.autoSaveQueued ? "saving" : "pending",
+          savedPath: null,
+          cleanPath: null,
+          printed: false,
+        };
+        setLiveFilmstrip((prev) =>
+          [item, ...prev.filter((it) => it.shotIndex !== item.shotIndex)].slice(
+            0,
+            60
+          )
+        );
+      })
+    );
+
+    track(
+      chromaApi.onCameraPhotoSaved((ev) => {
+        setLiveFilmstrip((prev) =>
+          prev.map((it) =>
+            it.shotIndex === ev.shotIndex
+              ? {
+                  ...it,
+                  status: "saved",
+                  savedPath: ev.savedPath,
+                  cleanPath: ev.cleanPath,
+                }
+              : it
+          )
+        );
+        showToast(
+          `Auto-saved #${String(ev.shotIndex).padStart(3, "0")} to Output Folder`
+        );
+      })
+    );
+
+    track(
+      chromaApi.onCameraPhotoPrinted((ev) => {
+        if (ev.success) {
+          setLiveFilmstrip((prev) =>
+            prev.map((it) =>
+              it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
+            )
+          );
+          showToast(
+            `Sent #${String(ev.shotIndex).padStart(3, "0")} to ${ev.printerName}`
+          );
+        } else {
+          showToast(
+            `Auto-Print failed on ${ev.printerName}: ${ev.error ?? "Printer error"}`,
+            true
+          );
+        }
+      })
+    );
+
+    track(
+      chromaApi.onCameraWatcherError((msg) => {
+        setDetectingFileName(null);
+        showToast(msg, true);
+      })
+    );
+
+    track(
+      chromaApi.onTetherSessionError((ev) => {
+        setDetectingFileName(null);
+        showToast(ev.message, true);
+        if (ev.disconnected) {
+          setTetherSession((prev) => ({
+            ...prev,
+            connected: false,
+            liveViewStreaming: false,
+          }));
+          setInspectingStillWhileLive(false);
+        }
+      })
+    );
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [showToast]);
+
+  // Recompute fast 17x17x17 base 3D LUT in Rust whenever target image, mode, or base match parameters change
+  useEffect(() => {
+    if (!loadedImage) return;
+    let cancelled = false;
+    chromaApi
+      .computePreviewLut(activeGradeSpec)
+      .then((lut) => {
+        if (!cancelled) setPreviewLut(lut);
+      })
+      .catch((err) => {
+        if (!cancelled) showToast(String(err), true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadedImage, activeGradeSpec, aiRefinement, showToast]);
+
+  const applyLoadedPayload = useCallback(
+    (payload: LoadedImagePayload, srcPath: string | null) => {
+      setLoadedImage(payload);
+      setLocalSourcePath(srcPath ?? payload.sourcePath ?? null);
+      setProposals(payload.proposals);
+      setAiRefinement(null);
+      setActiveLiveShotIndex(null);
+      if (activeFeedSelection || tetherSession.connected) {
+        setInspectingStillWhileLive(true);
+      }
+      const firstRec = payload.proposals.find((p) => p.style === adaptiveStyle);
+      if (firstRec) {
+        setAdaptiveSkinProt(firstRec.recommendedSkinProtection);
+      }
+    },
+    [adaptiveStyle, activeFeedSelection, tetherSession.connected]
+  );
+
+  const handleLoadLocalPath = useCallback(
+    async (path: string) => {
+      setBusyGrabbing(true);
+      try {
+        const payload = await chromaApi.loadLocalImage(path);
+        applyLoadedPayload(payload, path);
+      } catch (err) {
+        showToast(String(err), true);
+      } finally {
+        setBusyGrabbing(false);
+      }
+    },
+    [applyLoadedPayload, showToast]
+  );
+
+  const handleLoadReferencePath = useCallback(
+    async (path: string) => {
+      try {
+        const refPayload = await chromaApi.loadReferenceFromPath(path);
+        setReference(refPayload);
+        setActiveTab("reference");
+        showToast(`Loaded reference still "${refPayload.name}"`);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [showToast]
+  );
+
+  // Native Tauri OS file drag-and-drop
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    chromaApi
+      .onNativeFileDrop(
+        (paths, x, y) => {
+          if (!paths.length) return;
+          const filePath = paths[0];
+          const refZone = document.getElementById("cb-reference-dropzone");
+          if (refZone) {
+            const dpr = window.devicePixelRatio || 1;
+            const cssX = x / dpr;
+            const cssY = y / dpr;
+            const rect = refZone.getBoundingClientRect();
+            if (
+              cssX >= rect.left &&
+              cssX <= rect.right &&
+              cssY >= rect.top &&
+              cssY <= rect.bottom
+            ) {
+              handleLoadReferencePath(filePath);
+              return;
+            }
+          }
+          handleLoadLocalPath(filePath);
+        },
+        (hovering) => setIsDragHovering(hovering)
+      )
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [handleLoadLocalPath, handleLoadReferencePath]);
+
+  // Global Ctrl+V / Cmd+V clipboard paste listener
+  useEffect(() => {
+    const onPaste = async (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (!blob) continue;
+          e.preventDefault();
+          try {
+            const dataUrl = await blobToBase64(blob);
+            if (activeTab === "reference") {
+              const refPayload = await chromaApi.loadReferenceFromBytes(
+                dataUrl,
+                "Clipboard Still"
+              );
+              setReference(refPayload);
+              showToast("Pasted reference movie still from clipboard");
+            } else {
+              const imgPayload = await chromaApi.loadClipboardImage(
+                dataUrl,
+                "Clipboard Image"
+              );
+              applyLoadedPayload(imgPayload, null);
+              showToast("Loaded pasted image onto canvas");
+            }
+          } catch (err) {
+            showToast(String(err), true);
+          }
+          break;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [activeTab, applyLoadedPayload, showToast]);
+
+  const handlePasteButton = async () => {
+    try {
+      const clipItems = await navigator.clipboard.read();
+      for (const ci of clipItems) {
+        const imgType = ci.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await ci.getType(imgType);
+          const dataUrl = await blobToBase64(blob);
+          const refPayload = await chromaApi.loadReferenceFromBytes(
+            dataUrl,
+            "Clipboard Still"
+          );
+          setReference(refPayload);
+          showToast("Pasted reference movie still");
+          return;
+        }
+      }
+      showToast(
+        "No image found on system clipboard (copy an image and press Ctrl+V).",
+        true
+      );
+    } catch {
+      showToast(
+        "Press Ctrl+V (or Cmd+V) anywhere in ChromaBridge to paste an image.",
+        false
+      );
+    }
+  };
+
+  const handleGrabCanvas = async () => {
+    setBusyGrabbing(true);
+    try {
+      const payload = await chromaApi.grabActiveCanvas();
+      applyLoadedPayload(payload, null);
+      refreshPhotoshopStatus();
+      showToast(`Synced "${payload.sourceLabel}" from Photoshop`);
+    } catch (err) {
+      refreshPhotoshopStatus();
+      showToast(String(err), true);
+    } finally {
+      setBusyGrabbing(false);
+    }
+  };
+
+  const handleOpenLocalFile = async () => {
+    const path = await chromaApi.pickImageFile("Open Photo or Camera RAW");
+    if (path) {
+      await handleLoadLocalPath(path);
+    }
+  };
+
+  const handleLoadSampleChart = async () => {
+    try {
+      const chartUrl = generateCalibrationChartDataUrl();
+      const payload = await chromaApi.loadClipboardImage(
+        chartUrl,
+        "Calibration Test Chart"
+      );
+      applyLoadedPayload(payload, null);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleTogglePin = async () => {
+    const next = !alwaysOnTop;
+    try {
+      await chromaApi.setAlwaysOnTop(next);
+      setAlwaysOnTop(next);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleRunAiVision = async () => {
+    setBusyAi(true);
+    try {
+      const [refinement, updatedProposals] = await chromaApi.refineAiVision();
+      setAiRefinement(refinement);
+      setProposals(updatedProposals);
+      showToast(`AI Scene detected: ${refinement.sceneType}`);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setBusyAi(false);
+    }
+  };
+
+  // Overlay PNG slot pickers & clearers
+  const handlePickOverlayPng = async (
+    slot: "landscape" | "portrait" | "logo"
+  ) => {
+    const title =
+      slot === "landscape"
+        ? "Select Transparent Landscape PNG Frame"
+        : slot === "portrait"
+        ? "Select Transparent Portrait PNG Frame"
+        : "Select Transparent PNG Logo / Watermark";
+    const path = await chromaApi.pickPngFile(title);
+    if (!path) return;
+    if (slot === "landscape") {
+      setOverlayConfig((prev) => ({
+        ...prev,
+        enableFrame: true,
+        landscapeFramePath: path,
+      }));
+    } else if (slot === "portrait") {
+      setOverlayConfig((prev) => ({
+        ...prev,
+        enableFrame: true,
+        portraitFramePath: path,
+      }));
+    } else {
+      setOverlayConfig((prev) => ({
+        ...prev,
+        enableLogo: true,
+        logoPath: path,
+      }));
+    }
+  };
+
+  const handleClearOverlayPng = (slot: "landscape" | "portrait" | "logo") => {
+    if (slot === "landscape") {
+      setOverlayConfig((prev) => ({ ...prev, landscapeFramePath: null }));
+    } else if (slot === "portrait") {
+      setOverlayConfig((prev) => ({ ...prev, portraitFramePath: null }));
+    } else {
+      setOverlayConfig((prev) => ({ ...prev, logoPath: null }));
+    }
+  };
+
+  // Live Capture handlers
+  const handleStartLiveWatching = async () => {
+    try {
+      const st = await chromaApi.startLiveCapture({
+        watchDir: liveWatchDir,
+        outputDir: liveOutputDir,
+        settings: currentLiveDynamicSettings,
+      });
+      setLiveStatus(st);
+      setLiveFilmstrip([]);
+      setActiveLiveShotIndex(null);
+      showToast(`Live Capture watching "${liveWatchDir}"`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handlePauseResumeLive = async () => {
+    try {
+      const st = await chromaApi.pauseLiveCapture(!liveStatus.paused);
+      setLiveStatus(st);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleStopLive = async () => {
+    try {
+      await chromaApi.stopLiveCapture();
+      setLiveStatus({
+        running: false,
+        paused: false,
+        watchDir: null,
+        outputDir: null,
+        shotsCaptured: 0,
+      });
+      setDetectingFileName(null);
+      showToast("Live Capture stopped");
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleSelectLiveShot = async (item: LiveFilmstripItem) => {
+    setActiveLiveShotIndex(item.shotIndex);
+    setLoadedImage(item.imagePayload);
+    setLocalSourcePath(item.sourcePath);
+    setProposals(item.imagePayload.proposals);
+    if (activeFeedSelection || tetherSession.connected) {
+      setInspectingStillWhileLive(true);
+    }
+    chromaApi.loadLocalImage(item.sourcePath).catch(() => {});
+  };
+
+  // Direct USB PTP Camera Tethering handlers
+  const handleConnectTetherCamera = async (cam: TetherCameraInfo) => {
+    if (!liveOutputDir.trim()) {
+      showToast(
+        "Select a Save / Output Folder first before connecting your USB camera.",
+        true
+      );
+      return;
+    }
+    setBusyConnectingTether(true);
+    try {
+      const st = await chromaApi.connectTetherCamera({
+        cameraId: cam.id,
+        cameraModel: cam.model,
+        vendor: cam.vendor,
+        transport: cam.transport,
+        outputDir: liveOutputDir.trim(),
+        settings: currentLiveDynamicSettings,
+      });
+      setTetherSession(st);
+      setInspectingStillWhileLive(false);
+      setSettings((prev) => ({
+        ...prev,
+        lastLiveOutputDir: liveOutputDir.trim(),
+        lastTetherCameraId: cam.id,
+        lastCameraLabel: cam.model,
+      }));
+      showToast(`Connected to ${cam.model} via USB PTP`);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setBusyConnectingTether(false);
+    }
+  };
+
+  const handleDisconnectTetherCamera = async () => {
+    try {
+      await chromaApi.disconnectTetherCamera();
+    } catch {
+      // ignore
+    } finally {
+      setTetherSession({
+        connected: false,
+        cameraId: null,
+        cameraModel: null,
+        vendor: null,
+        outputDir: null,
+        liveViewStreaming: false,
+        supportsLiveView: false,
+        shotsCaptured: 0,
+      });
+      setInspectingStillWhileLive(false);
+      setDetectingFileName(null);
+      showToast("USB camera disconnected");
+    }
+  };
+
+  const handleTriggerTetherShutter = async () => {
+    setBusyTriggeringShutter(true);
+    try {
+      await chromaApi.triggerTetherShutter();
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setBusyTriggeringShutter(false);
+    }
+  };
+
+  // Direct Camera Feed handlers
+  const handleConnectCameraFeed = async (cfg: LiveFeedSelectionConfig) => {
+    setActiveFeedSelection(cfg);
+    setInspectingStillWhileLive(false);
+    const nextSettings: AppSettings = {
+      ...settings,
+      lastCameraLabel: cfg.deviceLabel,
+      lastCameraResolution: cfg.resolution,
+    };
+    setSettings(nextSettings);
+    chromaApi.updateAppSettings(nextSettings).catch(() => {});
+  };
+
+  const handleDisconnectCameraFeed = () => {
+    setActiveFeedSelection(null);
+    setInspectingStillWhileLive(false);
+    showToast("Camera feed disconnected");
+  };
+
+  const handleAnalyzeLiveSceneFrame = useCallback(
+    async (dataUrl: string, label: string) => {
+      try {
+        const payload = await chromaApi.loadClipboardImage(dataUrl, label);
+        setLoadedImage(payload);
+        setProposals(payload.proposals);
+      } catch {
+        // Non-fatal background calibration
+      }
+    },
+    []
+  );
+
+  const handleCaptureLiveSnapshot = useCallback(
+    async (fullResDataUrl: string) => {
+      setBusyCapturingSnapshot(true);
+      const nextIdx = Math.max(snapshotCounter, liveStatus.shotsCaptured) + 1;
+      setSnapshotCounter(nextIdx);
+      const fileName = `LiveSnap_${String(nextIdx).padStart(4, "0")}.jpg`;
+      const shouldAutoSave =
+        liveBehavior === "auto_grade_and_save" && Boolean(liveOutputDir.trim());
+
+      try {
+        const res = await chromaApi.processCameraSnapshot({
+          bytesBase64: fullResDataUrl,
+          fileName,
+          outputDir: liveOutputDir.trim() || null,
+          autoSave: shouldAutoSave,
+          shotIndex: nextIdx,
+          settings: currentLiveDynamicSettings,
+        });
+
+        setLoadedImage(res.imagePayload);
+        setLocalSourcePath(res.sourcePath);
+        setProposals(res.imagePayload.proposals);
+        setActiveLiveShotIndex(res.shotIndex);
+
+        const filmItem: LiveFilmstripItem = {
+          shotIndex: res.shotIndex,
+          sourcePath: res.sourcePath,
+          fileName,
+          isRaw: false,
+          thumbDataUrl: res.thumbDataUrl,
+          imagePayload: res.imagePayload,
+          status: res.savedPath ? "saved" : "pending",
+          savedPath: res.savedPath,
+          cleanPath: res.cleanPath,
+          printed: res.printed,
+        };
+        setLiveFilmstrip((prev) => [filmItem, ...prev].slice(0, 60));
+
+        if (res.printError) {
+          showToast(
+            `Snapshot saved, but Auto-Print failed: ${res.printError}`,
+            true
+          );
+        } else if (res.printed) {
+          showToast(
+            `Captured, saved & printed #${String(res.shotIndex).padStart(3, "0")}`
+          );
+        } else if (res.savedPath) {
+          showToast(
+            `Captured & saved #${String(res.shotIndex).padStart(3, "0")} to Output Folder`
+          );
+        } else {
+          setInspectingStillWhileLive(true);
+          showToast(
+            liveOutputDir.trim()
+              ? `Captured #${String(res.shotIndex).padStart(3, "0")} — tweak sliders & click Save Shot`
+              : `Captured #${String(res.shotIndex).padStart(3, "0")} — click Save, Print, or Apply to Photoshop`
+          );
+        }
+      } catch (err) {
+        showToast(String(err), true);
+      } finally {
+        setBusyCapturingSnapshot(false);
+      }
+    },
+    [
+      snapshotCounter,
+      liveStatus.shotsCaptured,
+      liveBehavior,
+      liveOutputDir,
+      currentLiveDynamicSettings,
+      showToast,
+    ]
+  );
+
+  const handleSaveLivePendingShot = async (item: LiveFilmstripItem) => {
+    if (!liveOutputDir.trim()) {
+      showToast("Select a Save / Output Folder in Live Capture first.", true);
+      return;
+    }
+    setBusySavingLiveShot(true);
+    try {
+      const res = await chromaApi.saveLivePhoto(
+        item.sourcePath,
+        liveOutputDir,
+        item.shotIndex,
+        currentLiveDynamicSettings
+      );
+      setLiveFilmstrip((prev) =>
+        prev.map((it) =>
+          it.shotIndex === item.shotIndex
+            ? {
+                ...it,
+                status: "saved",
+                savedPath: res.savedPath,
+                cleanPath: res.cleanPath,
+                printed: res.printed || it.printed,
+              }
+            : it
+        )
+      );
+      showToast(
+        res.printed
+          ? `Saved & printed #${String(item.shotIndex).padStart(3, "0")}`
+          : `Saved #${String(item.shotIndex).padStart(3, "0")} to Output Folder`
+      );
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setBusySavingLiveShot(false);
+    }
+  };
+
+  // Direct Print handlers
+  const hasAnyActiveOverlay = Boolean(
+    (overlayConfig.enableFrame &&
+      (overlayConfig.landscapeFramePath || overlayConfig.portraitFramePath)) ||
+      (overlayConfig.enableLogo && overlayConfig.logoPath) ||
+      (overlayConfig.enableQr && overlayConfig.qrUrlTemplate.trim())
+  );
+
+  const handleOpenToolbarPrint = () => {
+    if (!loadedImage) return;
+    setPrintModalTarget({
+      open: true,
+      label: loadedImage.sourceLabel,
+      alreadyRenderedPath: null,
+      sourcePath: localSourcePath,
+    });
+  };
+
+  const handleQuickPrintLiveShot = (item: LiveFilmstripItem) => {
+    setPrintModalTarget({
+      open: true,
+      label: `#${String(item.shotIndex).padStart(3, "0")} ${item.fileName}`,
+      alreadyRenderedPath: item.savedPath,
+      sourcePath: item.sourcePath,
+    });
+  };
+
+  const handleExecutePrint = async (
+    job: PrintJobConfig,
+    includeOverlays: boolean
+  ) => {
+    showToast(`Printing to ${job.printerName}...`);
+    try {
+      const msg = await chromaApi.printImage({
+        alreadyRenderedPath: printModalTarget.alreadyRenderedPath,
+        sourcePath: printModalTarget.sourcePath,
+        grade: activeGradeSpec,
+        fineTune,
+        overlay: includeOverlays ? overlayConfig : null,
+        printJob: job,
+      });
+      setSettings((prev) => ({
+        ...prev,
+        lastPrinterName: job.printerName,
+        lastPaperSize: job.paperSize,
+      }));
+      showToast(msg);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleExportCube = async () => {
+    const defaultName = previewLut?.gradeTitle ?? "ChromaBridge_Grade";
+    const dest = await chromaApi.pickSaveCubePath(defaultName);
+    if (!dest) return;
+    try {
+      await chromaApi.exportCubeLut(activeGradeSpec, fineTune, dest);
+      showToast("Exported 33×33×33 .cube 3D LUT");
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleSaveStandaloneImage = async () => {
+    if (!loadedImage) return;
+    const dest = await chromaApi.pickSaveImagePath(loadedImage.sourceLabel);
+    if (!dest) return;
+    setBusyApplying(true);
+    try {
+      await chromaApi.exportStandaloneGradedImage(
+        localSourcePath,
+        dest,
+        activeGradeSpec,
+        fineTune,
+        overlayConfig
+      );
+      showToast("Saved full-resolution graded image");
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setBusyApplying(false);
+    }
+  };
+
+  const handleApplyToPhotoshop = async () => {
+    setBusyApplying(true);
+    try {
+      const res = await chromaApi.applyToPhotoshop(
+        activeGradeSpec,
+        fineTune,
+        previewLut?.gradeTitle,
+        settings.includeNativePsLayers
+      );
+      refreshPhotoshopStatus();
+      const warnSuffix =
+        res.warnings.length > 0 ? ` (${res.warnings[0]})` : "";
+      showToast(`Applied "${res.groupName}" to Photoshop${warnSuffix}`);
+    } catch (err) {
+      refreshPhotoshopStatus();
+      showToast(String(err), true);
+    } finally {
+      setBusyApplying(false);
+    }
+  };
+
+  const selectedPendingLiveShot = useMemo(
+    () =>
+      liveFilmstrip.find((it) => it.shotIndex === activeLiveShotIndex) ?? null,
+    [liveFilmstrip, activeLiveShotIndex]
+  );
+
+  return (
+    <div className="flex flex-col h-screen w-screen bg-[#1b1b1b] text-[#ebebeb] overflow-hidden">
+      <TopToolbar
+        psStatus={psStatus}
+        busyGrabbing={busyGrabbing}
+        alwaysOnTop={alwaysOnTop}
+        canPrint={Boolean(loadedImage)}
+        onRefreshPs={refreshPhotoshopStatus}
+        onGrabCanvas={handleGrabCanvas}
+        onOpenLocalFile={handleOpenLocalFile}
+        onOpenPrint={handleOpenToolbarPrint}
+        onTogglePin={handleTogglePin}
+        onOpenSettings={() => setShowSettings(true)}
+      />
+
+      <div
+        className={`flex-1 min-h-0 flex ${
+          isWideLayout ? "flex-row" : "flex-col"
+        } overflow-hidden`}
+      >
+        {tetherSession.connected && !inspectingStillWhileLive ? (
+          <TetherLiveView
+            session={tetherSession}
+            previewLut={previewLut}
+            fineTune={fineTune}
+            overlayConfig={overlayConfig}
+            overlayAssets={overlayAssets}
+            liveFilmstrip={liveFilmstrip}
+            activeLiveShotIndex={activeLiveShotIndex}
+            transferringFileName={detectingFileName}
+            busyShutter={busyTriggeringShutter}
+            isWideLayout={isWideLayout}
+            stackedHeight={stackedPreviewHeight}
+            isExpanded={isPreviewExpanded}
+            onResizeStackedHeight={setStackedPreviewHeight}
+            onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
+            onDisconnect={handleDisconnectTetherCamera}
+            onTriggerShutter={handleTriggerTetherShutter}
+            onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
+            onSelectLiveShot={handleSelectLiveShot}
+            onSaveLiveShot={handleSaveLivePendingShot}
+            onQuickPrintLiveShot={handleQuickPrintLiveShot}
+          />
+        ) : activeFeedSelection && !inspectingStillWhileLive ? (
+          <CameraFeedView
+            selection={activeFeedSelection}
+            previewLut={previewLut}
+            fineTune={fineTune}
+            overlayConfig={overlayConfig}
+            overlayAssets={overlayAssets}
+            liveFilmstrip={liveFilmstrip}
+            activeLiveShotIndex={activeLiveShotIndex}
+            busyCapturing={busyCapturingSnapshot}
+            isWideLayout={isWideLayout}
+            stackedHeight={stackedPreviewHeight}
+            isExpanded={isPreviewExpanded}
+            onResizeStackedHeight={setStackedPreviewHeight}
+            onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
+            onDisconnect={handleDisconnectCameraFeed}
+            onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
+            onCaptureSnapshot={handleCaptureLiveSnapshot}
+            onSelectLiveShot={handleSelectLiveShot}
+            onSaveLiveShot={handleSaveLivePendingShot}
+            onQuickPrintLiveShot={handleQuickPrintLiveShot}
+          />
+        ) : (
+          <LutPreviewCanvas
+            loadedImage={loadedImage}
+            previewLut={previewLut}
+            fineTune={fineTune}
+            overlayConfig={overlayConfig}
+            overlayAssets={overlayAssets}
+            liveFilmstrip={liveFilmstrip}
+            liveActive={
+              liveStatus.running ||
+              tetherSession.connected ||
+              Boolean(activeFeedSelection)
+            }
+            activeLiveShotIndex={activeLiveShotIndex}
+            isDragHovering={isDragHovering}
+            isWideLayout={isWideLayout}
+            stackedHeight={stackedPreviewHeight}
+            isExpanded={isPreviewExpanded}
+            onResizeStackedHeight={setStackedPreviewHeight}
+            onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
+            onBrowseImage={handleOpenLocalFile}
+            onLoadSampleChart={handleLoadSampleChart}
+            onSelectLiveShot={handleSelectLiveShot}
+            onSaveLiveShot={handleSaveLivePendingShot}
+            onQuickPrintLiveShot={handleQuickPrintLiveShot}
+            onReturnToLiveView={
+              (tetherSession.connected || Boolean(activeFeedSelection)) &&
+              inspectingStillWhileLive
+                ? () => setInspectingStillWhileLive(false)
+                : undefined
+            }
+          />
+        )}
+
+        {(!isPreviewExpanded || isWideLayout) && (
+          <div
+            className={`flex flex-col min-h-0 overflow-hidden bg-[#1b1b1b] ${
+              isWideLayout
+                ? "w-[392px] shrink-0 border-l border-[#333333]"
+                : "flex-1"
+            }`}
+          >
+            <DiagnosticsStrip diagnostics={loadedImage?.diagnostics ?? null} />
+
+            {/* 4-Tab Mode Bar */}
+            <nav className="grid grid-cols-4 bg-[#222222] border-b border-[#333333] shrink-0">
+              {(
+                [
+                  ["adaptive", "Adaptive"],
+                  ["reference", "Reference"],
+                  ["batch", "Batch/RAW"],
+                  ["live", "Live Cam"],
+                ] as [WorkspaceTab, string][]
+              ).map(([tabKey, label]) => {
+                const active = activeTab === tabKey;
+                const showPulse =
+                  tabKey === "live" &&
+                  (liveStatus.running ||
+                    tetherSession.connected ||
+                    Boolean(activeFeedSelection));
+                return (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => setActiveTab(tabKey)}
+                    className={`py-2 px-1 text-[11px] font-medium border-b-2 transition-colors cursor-pointer flex items-center justify-center gap-1 ${
+                      active
+                        ? "border-[#2680eb] text-white bg-[#282828]"
+                        : "border-transparent text-[#a6a6a6] hover:text-[#dfdfdf] hover:bg-[#262626]"
+                    }`}
+                  >
+                    {showPulse && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#2d9d78] animate-pulse shrink-0" />
+                    )}
+                    <span className="truncate">{label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Scrollable Active Mode Workspace */}
+            <main className="flex-1 min-h-0 overflow-y-auto bg-[#1b1b1b]">
+              {activeTab === "adaptive" && (
+                <AdaptiveTab
+                  proposals={proposals}
+                  selectedStyle={adaptiveStyle}
+                  skinProtection={adaptiveSkinProt}
+                  aiRefinement={aiRefinement}
+                  busyAi={busyAi}
+                  hasImage={Boolean(loadedImage)}
+                  hasApiKey={Boolean(settings.geminiApiKey.trim())}
+                  onSelectStyle={(style, recSkin) => {
+                    setAdaptiveStyle(style);
+                    if (typeof recSkin === "number") {
+                      setAdaptiveSkinProt(recSkin);
+                    }
+                  }}
+                  onChangeSkinProtection={setAdaptiveSkinProt}
+                  onRunAiVision={handleRunAiVision}
+                  onOpenSettings={() => setShowSettings(true)}
+                />
+              )}
+
+              {activeTab === "reference" && (
+                <ReferenceTab
+                  reference={reference}
+                  savedLooks={savedLooks}
+                  colorMatch={refColorMatch}
+                  toneMatch={refToneMatch}
+                  skinProtection={refSkinProt}
+                  onBrowseReference={async () => {
+                    const p = await chromaApi.pickImageFile(
+                      "Select Reference Movie Still or Photo"
+                    );
+                    if (p) await handleLoadReferencePath(p);
+                  }}
+                  onPasteReference={handlePasteButton}
+                  onChangeColorMatch={setRefColorMatch}
+                  onChangeToneMatch={setRefToneMatch}
+                  onChangeSkinProtection={setRefSkinProt}
+                  onSaveLook={async (name) => {
+                    const saved = await chromaApi.saveReferenceLook(name);
+                    setSavedLooks((prev) =>
+                      [...prev, saved].sort((a, b) =>
+                        a.name.localeCompare(b.name)
+                      )
+                    );
+                    showToast(`Pinned "${saved.name}" to Saved Looks`);
+                  }}
+                  onSelectSavedLook={async (id) => {
+                    try {
+                      const payload = await chromaApi.selectSavedLook(id);
+                      setReference(payload);
+                    } catch (err) {
+                      showToast(String(err), true);
+                    }
+                  }}
+                  onDeleteSavedLook={async (id) => {
+                    await chromaApi.deleteSavedLook(id);
+                    setSavedLooks((prev) => prev.filter((l) => l.id !== id));
+                  }}
+                />
+              )}
+
+              {activeTab === "batch" && (
+                <BatchTab
+                  fineTune={fineTune}
+                  activeAdaptiveStyle={adaptiveStyle}
+                  adaptiveSkinProtection={adaptiveSkinProt}
+                  activeReference={reference}
+                  refColorMatch={refColorMatch}
+                  refToneMatch={refToneMatch}
+                  refSkinProtection={refSkinProt}
+                  savedLooks={savedLooks}
+                  overlayConfig={overlayConfig}
+                  onOpenOverlayDrawer={() => setOverlayOpen(true)}
+                  onSpotCheckFile={handleLoadLocalPath}
+                  onStatusToast={showToast}
+                />
+              )}
+
+              {activeTab === "live" && (
+                <LiveCaptureTab
+                  tetherSession={tetherSession}
+                  busyConnectingTether={busyConnectingTether}
+                  busyTriggeringShutter={busyTriggeringShutter}
+                  lastTetherCameraId={settings.lastTetherCameraId}
+                  onConnectTetherCamera={handleConnectTetherCamera}
+                  onDisconnectTetherCamera={handleDisconnectTetherCamera}
+                  onTriggerTetherShutter={handleTriggerTetherShutter}
+                  activeFeedSelection={activeFeedSelection}
+                  inspectingStillWhileLive={inspectingStillWhileLive}
+                  lastCameraLabel={settings.lastCameraLabel}
+                  lastCameraResolution={
+                    (["auto", "1080p", "720p"].includes(
+                      settings.lastCameraResolution
+                    )
+                      ? settings.lastCameraResolution
+                      : "auto") as CameraResolutionPreset
+                  }
+                  busyCapturingSnapshot={busyCapturingSnapshot}
+                  onConnectCameraFeed={handleConnectCameraFeed}
+                  onDisconnectCameraFeed={handleDisconnectCameraFeed}
+                  onReturnToLiveFeed={() => setInspectingStillWhileLive(false)}
+                  onTriggerCaptureFromSidebar={() => {
+                    window.dispatchEvent(new CustomEvent("cb-trigger-snapshot"));
+                  }}
+                  status={liveStatus}
+                  detectingFileName={detectingFileName}
+                  watchDir={liveWatchDir}
+                  outputDir={liveOutputDir}
+                  onChangeWatchDir={setLiveWatchDir}
+                  onChangeOutputDir={setLiveOutputDir}
+                  liveGradeMode={liveGradeMode}
+                  onChangeLiveGradeMode={setLiveGradeMode}
+                  adaptiveStyle={adaptiveStyle}
+                  onChangeAdaptiveStyle={setAdaptiveStyle}
+                  activeReference={reference}
+                  savedLooks={savedLooks}
+                  onSelectSavedLook={async (id) => {
+                    try {
+                      const payload = await chromaApi.selectSavedLook(id);
+                      setReference(payload);
+                    } catch (err) {
+                      showToast(String(err), true);
+                    }
+                  }}
+                  overlayConfig={overlayConfig}
+                  onChangeOverlayConfig={setOverlayConfig}
+                  onOpenOverlayDrawer={() => setOverlayOpen(true)}
+                  behavior={liveBehavior}
+                  onChangeBehavior={setLiveBehavior}
+                  exportFormat={liveExportFormat}
+                  onChangeExportFormat={setLiveExportFormat}
+                  jpegQuality={liveJpegQuality}
+                  onChangeJpegQuality={setLiveJpegQuality}
+                  autoPrint={liveAutoPrint}
+                  onChangeAutoPrint={setLiveAutoPrint}
+                  autoPrintJob={liveAutoPrintJob}
+                  onChangeAutoPrintJob={setLiveAutoPrintJob}
+                  selectedPendingShot={selectedPendingLiveShot}
+                  busySavingShot={busySavingLiveShot}
+                  onStartWatching={handleStartLiveWatching}
+                  onPauseResumeWatching={handlePauseResumeLive}
+                  onStopWatching={handleStopLive}
+                  onSavePendingShot={handleSaveLivePendingShot}
+                />
+              )}
+            </main>
+
+            {/* Collapsible Overlay, Frame, Logo & Dynamic QR Drawer */}
+            <OverlayPanel
+              open={overlayOpen}
+              onToggleOpen={() => setOverlayOpen((o) => !o)}
+              config={overlayConfig}
+              assets={overlayAssets}
+              presets={overlayPresets}
+              onChange={setOverlayConfig}
+              onPickPng={handlePickOverlayPng}
+              onClearPng={handleClearOverlayPng}
+              onSavePreset={async (name) => {
+                const meta = await chromaApi.saveOverlayPreset(
+                  name,
+                  overlayConfig
+                );
+                setOverlayPresets((prev) =>
+                  [...prev, meta].sort((a, b) => a.name.localeCompare(b.name))
+                );
+                showToast(`Saved Event Preset "${meta.name}"`);
+              }}
+              onSelectPreset={async (id) => {
+                try {
+                  const cfg = await chromaApi.loadOverlayPreset(id);
+                  setOverlayConfig(cfg);
+                  showToast("Loaded Event Overlay Preset");
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onDeletePreset={async (id) => {
+                await chromaApi.deleteOverlayPreset(id);
+                setOverlayPresets((prev) => prev.filter((p) => p.id !== id));
+              }}
+            />
+
+            {/* Collapsible Fine-Tune & Split Tone Drawer */}
+            <FineTunePanel fineTune={fineTune} onChange={setFineTune} />
+          </div>
+        )}
+      </div>
+
+      {/* Toast Feedback Banner */}
+      {toast && (
+        <div
+          className={`px-2.5 py-1.5 text-[11px] border-t flex items-center justify-between gap-2 shrink-0 ${
+            toast.isError
+              ? "bg-[#361b1d] border-[#6e2c30] text-[#ffb3b8]"
+              : "bg-[#192a3d] border-[#294d73] text-[#bad9ff]"
+          }`}
+        >
+          <span className="truncate">{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-[10px] opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Persistent Footer: Global Intensity + Export .cube + Save + Apply to Photoshop */}
+      <footer className="px-2.5 py-2 bg-[#232323] border-t border-[#333333] space-y-2 shrink-0">
+        <div className="grid grid-cols-[62px_1fr_38px] items-center gap-2">
+          <span className="text-[11px] font-medium text-[#dfdfdf]">
+            Intensity
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={Math.round(fineTune.intensity * 100)}
+            onChange={(e) =>
+              setFineTune({
+                ...fineTune,
+                intensity: Number(e.target.value) / 100,
+              })
+            }
+            onDoubleClick={() => setFineTune({ ...fineTune, intensity: 1.0 })}
+            title="Links directly to Photoshop ChromaBridge Layer Group Opacity (double-click for 100%)"
+            className="cb-slider"
+          />
+          <span className="text-[11px] text-right font-medium text-[#e5e5e5] tabular-nums">
+            {Math.round(fineTune.intensity * 100)}%
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleExportCube}
+            title="Export 33×33×33 .cube 3D LUT file"
+            className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded bg-[#2d2d2d] hover:bg-[#3a3a3a] border border-[#404040] text-[11px] text-[#e2e2e2] cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>.cube</span>
+          </button>
+
+          {loadedImage && !loadedImage.sourceIsPs && (
+            <button
+              type="button"
+              disabled={busyApplying}
+              onClick={handleSaveStandaloneImage}
+              title="Export full-resolution graded photo (composites active Frame, Logo & QR)"
+              className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded bg-[#2d2d2d] hover:bg-[#3a3a3a] border border-[#404040] text-[11px] text-[#e2e2e2] cursor-pointer"
+            >
+              <ImageDown className="w-3.5 h-3.5" />
+              <span>Save</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={busyApplying}
+            onClick={handleApplyToPhotoshop}
+            title="Bake 33×33×33 .cube LUT and apply non-destructive ChromaBridge layer group to active Photoshop document"
+            className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-50 text-white font-semibold text-[11.5px] transition-colors cursor-pointer"
+          >
+            {busyApplying ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Layers className="w-3.5 h-3.5" />
+            )}
+            <span>Apply to Photoshop</span>
+          </button>
+        </div>
+      </footer>
+
+      {printModalTarget.open && (
+        <PrintModal
+          defaultPrinterName={settings.lastPrinterName}
+          defaultPaperSize={settings.lastPaperSize}
+          hasActiveOverlays={hasAnyActiveOverlay}
+          alreadyRenderedPath={printModalTarget.alreadyRenderedPath}
+          targetLabel={printModalTarget.label}
+          onPrint={handleExecutePrint}
+          onClose={() =>
+            setPrintModalTarget((prev) => ({ ...prev, open: false }))
+          }
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          settings={settings}
+          onSave={async (next) => {
+            await chromaApi.updateAppSettings(next);
+            setSettings(next);
+            showToast("Preferences saved");
+          }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+    </div>
+  );
+};

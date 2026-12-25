@@ -1,0 +1,47 @@
+[package]
+name = "chromabridge"
+version = "0.1.0"
+description = "Universal image-adaptive color grading, reference matching, and RAW batch companion for Adobe Photoshop"
+authors = ["ChromaBridge"]
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "chromabridge_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "~2.7.0", features = [] }
+
+[dependencies]
+tauri = { version = "~2.12.0", features = [] }
+tauri-plugin-dialog = "~2.8.0"
+tauri-plugin-fs = "~2.7.0"
+tauri-plugin-opener = "~2.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }
+rawler = "0.8"
+rayon = "1.10"
+walkdir = "2.5"
+thiserror = "2.0"
+ureq = { version = "2.12", features = ["json"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+notify = "8"
+notify-debouncer-mini = "0.6"
+qrcode = { version = "0.14", default-features = false }
+chrono = "0.4"
+percent-encoding = "2.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_PortableDevices",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Foundation",
+] }
+
+[dev-dependencies]
+tempfile = "3.15"
