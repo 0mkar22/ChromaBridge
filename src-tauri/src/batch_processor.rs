@@ -6,6 +6,7 @@ use crate::color_engine::raw_decoder::{
 use crate::color_engine::reference_match::{
     compute_reference_stats, generate_reference_match_base_lut, ReferenceStats,
 };
+use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
 use image::codecs::jpeg::JpegEncoder;
@@ -473,6 +474,7 @@ fn process_single_batch_item(
 
     let full_lut = base_lut.bake_with_fine_tune(fine_tune, true);
     full_lut.apply_in_place_f32(&mut img);
+    apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Err("Cancelled".to_string());

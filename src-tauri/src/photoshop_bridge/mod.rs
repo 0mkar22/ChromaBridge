@@ -207,6 +207,7 @@ pub fn apply_grade_to_photoshop(
     cube_path: &Path,
     grade_name: &str,
     intensity_pct: f32,
+    sharpness_pct: f32,
     include_native_layers: bool,
     fallback: &FallbackNativeParams,
 ) -> Result<ApplyResult, String> {
@@ -219,6 +220,7 @@ pub fn apply_grade_to_photoshop(
         .replace("__RESULT_PATH__", &escape_jsx_path(&result_path))
         .replace("__GRADE_NAME__", if clean_name.is_empty() { "Grade" } else { &clean_name })
         .replace("__INTENSITY_PCT__", &format!("{:.0}", intensity_pct.clamp(0.0, 100.0)))
+        .replace("__SHARPNESS_PCT__", &format!("{:.0}", sharpness_pct.clamp(0.0, 100.0)))
         .replace("__INCLUDE_NATIVE__", if include_native_layers { "true" } else { "false" })
         .replace("__FALLBACK_SHADOW_R__", &fallback.shadow_rgb[0].to_string())
         .replace("__FALLBACK_SHADOW_G__", &fallback.shadow_rgb[1].to_string())

@@ -4,6 +4,7 @@ use crate::color_engine::raw_decoder::{decode_any_image_f32, is_raw_path, is_sup
 use crate::color_engine::reference_match::{
     compute_reference_stats, generate_reference_match_base_lut, ReferenceStats,
 };
+use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::commands::{encode_rgb8_jpeg_data_url, GradeSpec, LoadedImagePayload};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
@@ -49,6 +50,8 @@ pub struct LiveCaptureDynamicSettings {
     pub jpeg_quality: u8,
     pub auto_print: bool,
     pub print_config: Option<PrintJobConfig>,
+    #[serde(default)]
+    pub manual_rotation_deg: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,10 +336,15 @@ pub fn grade_composite_and_save_photo(
     overlay_cache: &PreparedOverlayCache,
     decoded_override: Option<RgbF32Image>,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
+    let has_exif_rot = decoded_override.is_none()
+        && crate::tether::orientation::file_has_non_zero_exif_orientation(src_path);
     let mut img = match decoded_override {
         Some(existing) => existing,
         None => decode_any_image_f32(src_path)?,
     };
+    if !has_exif_rot && dyn_cfg.manual_rotation_deg % 360 != 0 {
+        img = img.rotate_cw(dyn_cfg.manual_rotation_deg);
+    }
 
     let base_lut = match &dyn_cfg.grade {
         GradeSpec::Adaptive {
@@ -369,6 +377,11 @@ pub fn grade_composite_and_save_photo(
 
     let full_lut = base_lut.bake_with_fine_tune(&dyn_cfg.fine_tune, true);
     full_lut.apply_in_place_f32(&mut img);
+    apply_luminance_unsharp_mask_f32(
+        &mut img,
+        dyn_cfg.fine_tune.sharpness,
+        dyn_cfg.fine_tune.intensity,
+    );
 
     let file_name = src_path
         .file_name()

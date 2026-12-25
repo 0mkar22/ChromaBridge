@@ -19,10 +19,14 @@ import {
   PowerOff,
   Printer,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
   Save,
   Sparkles,
 } from "lucide-react";
+import { chromaApi } from "../lib/tauriClient";
 import { WebGlLutRenderer } from "../lib/webglLutRenderer";
+import { LivePrintCluster } from "./LivePrintCluster";
 import type {
   Anchor9,
   CameraResolutionPreset,
@@ -32,6 +36,7 @@ import type {
   OverlayConfig,
   OverlayVisualAssets,
   PreviewLutPayload,
+  PrintJobConfig,
 } from "../types/chroma";
 
 interface CameraFeedViewProps {
@@ -43,6 +48,14 @@ interface CameraFeedViewProps {
   liveFilmstrip: LiveFilmstripItem[];
   activeLiveShotIndex: number | null;
   busyCapturing: boolean;
+  busyQuickPrinting: boolean;
+  quickPrintJob: PrintJobConfig;
+  onChangeQuickPrintJob: (next: PrintJobConfig) => void;
+  autoRotate: boolean;
+  manualRotationDeg: number;
+  onToggleAutoRotate: () => void;
+  onRotateStep: (deltaDeg: number) => void;
+  onResetManualRotation: () => void;
   isWideLayout: boolean;
   stackedHeight: number;
   isExpanded: boolean;
@@ -50,7 +63,14 @@ interface CameraFeedViewProps {
   onToggleExpand: () => void;
   onDisconnect: () => void;
   onAnalyzeSceneFrame: (dataUrl: string, label: string) => void;
-  onCaptureSnapshot: (fullResDataUrl: string) => void;
+  onCaptureSnapshot: (
+    fullResDataUrl: string,
+    printOverride?: PrintJobConfig | null
+  ) => void;
+  onDirectPrintLatestShot: (
+    shot: LiveFilmstripItem,
+    job: PrintJobConfig
+  ) => void;
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
@@ -165,8 +185,11 @@ async function openCameraStreamWithFallback(
     });
   }
 
-  // Universal fallback if specific resolution constraint is unsupported by capture card / webcam
-  attempts.push(exactDevice ? { deviceId: exactDevice } : true as unknown as MediaTrackConstraints);
+  attempts.push(
+    exactDevice
+      ? { deviceId: exactDevice }
+      : (true as unknown as MediaTrackConstraints)
+  );
 
   let lastErr: unknown = null;
   for (const videoConstraint of attempts) {
@@ -181,7 +204,6 @@ async function openCameraStreamWithFallback(
         err && typeof err === "object" && "name" in err
           ? String((err as { name: string }).name)
           : "";
-      // Only fall through on constraint errors; stop immediately if hardware is locked or denied
       if (
         errName !== "OverconstrainedError" &&
         errName !== "ConstraintNotSatisfiedError"
@@ -202,6 +224,14 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   liveFilmstrip,
   activeLiveShotIndex,
   busyCapturing,
+  busyQuickPrinting,
+  quickPrintJob,
+  onChangeQuickPrintJob,
+  autoRotate,
+  manualRotationDeg,
+  onToggleAutoRotate,
+  onRotateStep,
+  onResetManualRotation,
   isWideLayout,
   stackedHeight,
   isExpanded,
@@ -210,6 +240,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   onDisconnect,
   onAnalyzeSceneFrame,
   onCaptureSnapshot,
+  onDirectPrintLatestShot,
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
@@ -221,12 +252,22 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
 
-  // Live render refs so the 60 FPS rAF loop always reads latest uniforms without restarting the stream
   const splitPosRef = useRef<number>(0.5);
   const holdBeforeRef = useRef<boolean>(false);
   const fineTuneRef = useRef<FineTuneParams>(fineTune);
   const mirrorRef = useRef<boolean>(false);
   const liveGradeRef = useRef<boolean>(true);
+  const rawVideoDimsRef = useRef<{ w: number; h: number }>({
+    w: 1280,
+    h: 720,
+  });
+
+  const [detectedAutoRotDeg, setDetectedAutoRotDeg] = useState<number>(0);
+  const effectiveRotationDeg =
+    (((autoRotate ? detectedAutoRotDeg : 0) + manualRotationDeg) % 360 + 360) %
+    360;
+  const rotationRef = useRef<number>(effectiveRotationDeg);
+  rotationRef.current = effectiveRotationDeg;
 
   const [connecting, setConnecting] = useState<boolean>(true);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -257,6 +298,28 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   mirrorRef.current = mirror;
   liveGradeRef.current = liveGradeEnabled;
 
+  const syncRotatedStreamDims = useCallback((rotDeg: number) => {
+    const raw = rawVideoDimsRef.current;
+    if (raw.w <= 0 || raw.h <= 0) return;
+    const swapped = rotDeg === 90 || rotDeg === 270;
+    const effW = swapped ? raw.h : raw.w;
+    const effH = swapped ? raw.w : raw.h;
+    if (
+      canvasRef.current &&
+      (canvasRef.current.width !== effW || canvasRef.current.height !== effH)
+    ) {
+      canvasRef.current.width = effW;
+      canvasRef.current.height = effH;
+    }
+    setStreamDims((prev) =>
+      prev.w === effW && prev.h === effH ? prev : { w: effW, h: effH }
+    );
+  }, []);
+
+  useEffect(() => {
+    syncRotatedStreamDims(effectiveRotationDeg);
+  }, [effectiveRotationDeg, syncRotatedStreamDims]);
+
   const stopActiveTracks = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -278,7 +341,6 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     }
   }, []);
 
-  // Guarantee hardware camera release if window closes or reloads
   useEffect(() => {
     const onBeforeUnload = () => stopActiveTracks();
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -288,7 +350,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     };
   }, [stopActiveTracks]);
 
-  // Initialize WebGL2 renderer once
+  // Initialize WebGL2 renderer once on the persistent canvas
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -304,7 +366,6 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     }
   }, []);
 
-  // Push latest 17x17x17 LUT into WebGL2 3D texture whenever grade changes
   useEffect(() => {
     if (!rendererRef.current) return;
     if (previewLut) {
@@ -348,46 +409,145 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     return () => ro.disconnect();
   }, [syncFittedBox]);
 
+  // Grabs an upright, rotated (and optionally mirrored) frame from `<video>` so snapshots, saves, and prints match the viewport
   const grabFrameDataUrl = useCallback(
     (maxEdge?: number, respectMirror = false): string | null => {
       const video = videoRef.current;
       if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
         return null;
       }
-      let w = video.videoWidth;
-      let h = video.videoHeight;
-      if (maxEdge && Math.max(w, h) > maxEdge) {
-        const scale = maxEdge / Math.max(w, h);
-        w = Math.max(1, Math.round(w * scale));
-        h = Math.max(1, Math.round(h * scale));
+      let srcW = video.videoWidth;
+      let srcH = video.videoHeight;
+      if (maxEdge && Math.max(srcW, srcH) > maxEdge) {
+        const scale = maxEdge / Math.max(srcW, srcH);
+        srcW = Math.max(1, Math.round(srcW * scale));
+        srcH = Math.max(1, Math.round(srcH * scale));
       }
+
+      const rot = rotationRef.current;
+      const swapped = rot === 90 || rot === 270;
+      const outW = swapped ? srcH : srcW;
+      const outH = swapped ? srcW : srcH;
+
       const offscreen = document.createElement("canvas");
-      offscreen.width = w;
-      offscreen.height = h;
+      offscreen.width = outW;
+      offscreen.height = outH;
       const ctx = offscreen.getContext("2d");
       if (!ctx) return null;
+
+      ctx.save();
       if (respectMirror && mirrorRef.current) {
-        ctx.translate(w, 0);
+        ctx.translate(outW, 0);
         ctx.scale(-1, 1);
       }
-      ctx.drawImage(video, 0, 0, w, h);
+      ctx.translate(outW * 0.5, outH * 0.5);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(video, -srcW * 0.5, -srcH * 0.5, srcW, srcH);
+      ctx.restore();
+
       return offscreen.toDataURL("image/jpeg", 0.96);
     },
     []
   );
 
-  // Sidebar "Capture Snapshot" button fires this event so it shares the same full-res grab path
+  // Grabs a tiny unrotated, unmirrored raw sensor probe for OS upright-face auto-rotation detection
+  const grabRawSensorProbeDataUrl = useCallback(
+    (maxEdge = 320): string | null => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        return null;
+      }
+      let w = video.videoWidth;
+      let h = video.videoHeight;
+      if (Math.max(w, h) > maxEdge) {
+        const scale = maxEdge / Math.max(w, h);
+        w = Math.max(48, Math.round(w * scale));
+        h = Math.max(48, Math.round(h * scale));
+      }
+      const probe = document.createElement("canvas");
+      probe.width = w;
+      probe.height = h;
+      const ctx = probe.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(video, 0, 0, w, h);
+      return probe.toDataURL("image/jpeg", 0.84);
+    },
+    []
+  );
+
+  useEffect(() => {
+    setDetectedAutoRotDeg(0);
+  }, [selection.deviceId]);
+
+  // Real-time Auto-Rotation loop (polls OS upright-face orientation detector every 650ms with hysteresis)
+  useEffect(() => {
+    if (!autoRotate || connecting || Boolean(streamError)) return;
+
+    let cancelled = false;
+    let inFlight = false;
+    let hasInitialLock = false;
+    let pendingCandidate: number | null = null;
+
+    const runProbe = async () => {
+      if (cancelled || inFlight) return;
+      const probeUrl = grabRawSensorProbeDataUrl(320);
+      if (!probeUrl) return;
+      inFlight = true;
+      try {
+        const deg = await chromaApi.detectFrameAutoRotation(probeUrl);
+        if (cancelled || deg === null || deg === undefined) return;
+        const norm = ((deg % 360) + 360) % 360;
+
+        setDetectedAutoRotDeg((prev) => {
+          if (!hasInitialLock) {
+            hasInitialLock = true;
+            pendingCandidate = null;
+            return norm;
+          }
+          if (norm === prev) {
+            pendingCandidate = null;
+            return prev;
+          }
+          if (pendingCandidate === norm) {
+            pendingCandidate = null;
+            return norm;
+          }
+          pendingCandidate = norm;
+          return prev;
+        });
+      } catch {
+        // Ignore transient probe errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const initialTimer = setTimeout(() => {
+      void runProbe();
+    }, 240);
+    const interval = setInterval(() => {
+      void runProbe();
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [autoRotate, connecting, streamError, grabRawSensorProbeDataUrl]);
+
+  // Sidebar "Capture Snapshot" button trigger
   useEffect(() => {
     const onTrigger = () => {
       if (busyCapturing) return;
       const fullUrl = grabFrameDataUrl(undefined, true);
-      if (fullUrl) onCaptureSnapshot(fullUrl);
+      if (fullUrl) onCaptureSnapshot(fullUrl, null);
     };
     window.addEventListener("cb-trigger-snapshot", onTrigger);
     return () => window.removeEventListener("cb-trigger-snapshot", onTrigger);
   }, [busyCapturing, grabFrameDataUrl, onCaptureSnapshot]);
 
-  // Connect to selected camera & run WebGL2 video frame loop
+  // Connect to selected camera & run WebGL2 video frame loop (handles both Clean Feed and Live Grade + Rotation!)
   useEffect(() => {
     let cancelled = false;
     stopActiveTracks();
@@ -426,14 +586,10 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
         if (cancelled) return;
         const vw = video.videoWidth || 1280;
         const vh = video.videoHeight || 720;
-        setStreamDims({ w: vw, h: vh });
-        if (canvasRef.current) {
-          canvasRef.current.width = vw;
-          canvasRef.current.height = vh;
-        }
+        rawVideoDimsRef.current = { w: vw, h: vh };
+        syncRotatedStreamDims(rotationRef.current);
         setConnecting(false);
 
-        // Grab an initial proxy frame after auto-exposure settles (~300ms) so Rust computes real scene diagnostics/LUT
         setTimeout(() => {
           if (cancelled) return;
           const proxyUrl = grabFrameDataUrl(960, false);
@@ -449,25 +605,23 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
           if (
             v &&
             r &&
-            liveGradeRef.current &&
             v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
             v.videoWidth > 0
           ) {
             if (
-              canvasRef.current &&
-              (canvasRef.current.width !== v.videoWidth ||
-                canvasRef.current.height !== v.videoHeight)
+              rawVideoDimsRef.current.w !== v.videoWidth ||
+              rawVideoDimsRef.current.h !== v.videoHeight
             ) {
-              canvasRef.current.width = v.videoWidth;
-              canvasRef.current.height = v.videoHeight;
-              setStreamDims({ w: v.videoWidth, h: v.videoHeight });
+              rawVideoDimsRef.current = { w: v.videoWidth, h: v.videoHeight };
+              syncRotatedStreamDims(rotationRef.current);
             }
             r.setVideoFrame(v);
             r.render(
-              splitPosRef.current,
-              holdBeforeRef.current,
+              liveGradeRef.current ? splitPosRef.current : 1.0,
+              !liveGradeRef.current || holdBeforeRef.current,
               fineTuneRef.current,
-              mirrorRef.current
+              mirrorRef.current,
+              rotationRef.current
             );
           }
           rafRef.current = requestAnimationFrame(tick);
@@ -491,11 +645,11 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     selection.resolution,
     retryNonce,
     stopActiveTracks,
+    syncRotatedStreamDims,
     grabFrameDataUrl,
     onAnalyzeSceneFrame,
   ]);
 
-  // Split-slider dragging (active when Live Grade is ON)
   const updateSplitFromClientX = (clientX: number) => {
     const el = canvasRef.current;
     if (!el) return;
@@ -516,7 +670,6 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     };
   }, [isDraggingSplit]);
 
-  // Compact-mode height drag handle
   useEffect(() => {
     if (!isResizingStage) return;
     const onMove = (e: PointerEvent) => {
@@ -524,7 +677,9 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
       if (!stage) return;
       const top = stage.getBoundingClientRect().top;
       const maxAllowed = Math.max(260, window.innerHeight - 210);
-      onResizeStackedHeight(Math.min(maxAllowed, Math.max(220, e.clientY - top)));
+      onResizeStackedHeight(
+        Math.min(maxAllowed, Math.max(220, e.clientY - top))
+      );
     };
     const onUp = () => setIsResizingStage(false);
     window.addEventListener("pointermove", onMove);
@@ -535,7 +690,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     };
   }, [isResizingStage, onResizeStackedHeight]);
 
-  // Live Frame, Logo & Crisp QR Overlay geometry (un-mirrored so QR & text stay scannable!)
+  // Live Frame, Logo & Crisp QR Overlay geometry (switches between Landscape and Portrait frames automatically on rotation!)
   const overlayGeometry = useMemo(() => {
     if (!viewportBox || !liveGradeEnabled) return null;
     const cw = viewportBox.width;
@@ -627,6 +782,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   }, [viewportBox, liveGradeEnabled, streamDims, overlayConfig, overlayAssets]);
 
   const fillAvailableSpace = isWideLayout || isExpanded;
+  const latestShot = liveFilmstrip[0] ?? null;
 
   return (
     <section
@@ -645,28 +801,10 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
           fillAvailableSpace ? "flex-1 min-h-0" : ""
         }`}
       >
-        {/* Underlying HTML5 <video> element (shown directly when Clean Feed is selected, hidden texture source when Live Grade is ON) */}
-        <video
-          ref={videoRef}
-          playsInline
-          muted
-          style={
-            viewportBox
-              ? {
-                  width: `${viewportBox.width}px`,
-                  height: `${viewportBox.height}px`,
-                  transform: mirror ? "scaleX(-1)" : undefined,
-                }
-              : undefined
-          }
-          className={`shadow-[0_6px_24px_rgba(0,0,0,0.6)] bg-black ${
-            !connecting && !streamError && !liveGradeEnabled
-              ? "block"
-              : "hidden"
-          }`}
-        />
+        {/* Hidden HTML5 <video> hardware decoder feeding the persistent WebGL2 canvas */}
+        <video ref={videoRef} playsInline muted className="hidden" />
 
-        {/* Real-time 60 FPS WebGL2 3D LUT Graded Feed Canvas */}
+        {/* Real-time 60 FPS WebGL2 Feed Canvas (renders both Live Grade and Clean Feed with GPU rotation & mirror) */}
         <canvas
           ref={canvasRef}
           style={
@@ -682,12 +820,12 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
             setIsDraggingSplit(true);
             updateSplitFromClientX(e.clientX);
           }}
-          className={`cursor-ew-resize shadow-[0_6px_24px_rgba(0,0,0,0.6)] bg-black ${
-            !connecting && !streamError && liveGradeEnabled ? "block" : "hidden"
-          }`}
+          className={`shadow-[0_6px_24px_rgba(0,0,0,0.6)] bg-black ${
+            liveGradeEnabled ? "cursor-ew-resize" : "cursor-default"
+          } ${!connecting && !streamError ? "block" : "opacity-0 pointer-events-none absolute"}`}
         />
 
-        {/* Post-LUT PNG Frame, Logo & Crisp QR Live Preview (un-mirrored, clipped to 'After' side) */}
+        {/* Post-LUT PNG Frame, Logo & Crisp QR Live Preview */}
         {!connecting &&
           !streamError &&
           liveGradeEnabled &&
@@ -791,7 +929,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
           </div>
         )}
 
-        {/* Actionable Error State (Camera locked, permission denied, or unplugged) */}
+        {/* Actionable Error State */}
         {streamError && (
           <div className="max-w-[360px] bg-[#24191a] border border-[#612d31] rounded-md p-3.5 text-center space-y-2.5">
             <div className="flex items-center justify-center gap-1.5 text-[#ff9ea3] font-semibold text-[12px]">
@@ -825,18 +963,18 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
         {!connecting && !streamError && (
           <>
             {/* Live Status Pill */}
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/90 border border-[#383838] text-[10.5px] text-[#ebebeb] max-w-[52%] pointer-events-none">
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/90 border border-[#383838] text-[10.5px] text-[#ebebeb] max-w-[46%] pointer-events-none">
               <span className="w-2 h-2 rounded-full bg-[#e34850] animate-pulse shrink-0" />
               <span className="font-semibold text-[#ff8b90] shrink-0">
                 LIVE
               </span>
               <span className="truncate">{selection.deviceLabel}</span>
-              <span className="text-[#9e9e9e] tabular-nums shrink-0">
+              <span className="text-[#a8a8a8] tabular-nums shrink-0">
                 {streamDims.w}×{streamDims.h}
               </span>
             </div>
 
-            {/* Live View Helper Buttons */}
+            {/* Live View Helper Buttons (Including Auto + 90° Orientation Control) */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
               <button
                 type="button"
@@ -868,6 +1006,50 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
                   <Eye className="w-3.5 h-3.5" />
                 </button>
               )}
+
+              {/* Orientation Control: Auto + 90° CCW / CW Portrait rotate */}
+              <div className="flex items-center rounded border border-[#3a3a3a] bg-[#141414]/92 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={onToggleAutoRotate}
+                  title="Auto-rotate camera feed upright (detects upright face/subject orientation automatically)"
+                  className={`px-1.5 py-0.5 text-[10px] font-medium tabular-nums cursor-pointer transition-colors ${
+                    autoRotate
+                      ? "bg-[#2680eb]/30 text-[#92cbff]"
+                      : "text-[#a8a8a8] hover:text-[#e2e2e2]"
+                  }`}
+                >
+                  {autoRotate && detectedAutoRotDeg !== 0
+                    ? `Auto ${detectedAutoRotDeg}°`
+                    : "Auto"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRotateStep(-90)}
+                  title="Rotate camera feed 90° counter-clockwise (Grip-Up Portrait)"
+                  className="p-1 border-l border-[#343434] text-[#d6d6d6] hover:bg-[#272727] hover:text-white cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRotateStep(90)}
+                  title="Rotate camera feed 90° clockwise (Grip-Down Portrait)"
+                  className="p-1 border-l border-[#343434] text-[#d6d6d6] hover:bg-[#272727] hover:text-white cursor-pointer"
+                >
+                  <RotateCw className="w-3 h-3" />
+                </button>
+                {effectiveRotationDeg !== 0 && (
+                  <button
+                    type="button"
+                    onClick={onResetManualRotation}
+                    title={`Active rotation: ${effectiveRotationDeg}° (click to reset to 0°)`}
+                    className="px-1.5 py-0.5 border-l border-[#343434] bg-[#2680eb] text-white text-[10px] font-semibold tabular-nums cursor-pointer"
+                  >
+                    {effectiveRotationDeg}°
+                  </button>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -924,13 +1106,13 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
               )}
             </div>
 
-            {/* Bottom Shutter & Re-Analyze Action Bar */}
-            <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#b4b4b4] border border-[#2f2f2f]">
+            {/* Bottom Shutter, Direct Print & Re-Analyze Action Bar */}
+            <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none">
+              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#b4b4b4] border border-[#2f2f2f] hidden md:inline-block">
                 {liveGradeEnabled ? "Before" : "Clean Stream"}
               </span>
 
-              <div className="flex items-center gap-1.5 pointer-events-auto">
+              <div className="flex items-center gap-1.5 pointer-events-auto mx-auto">
                 <button
                   type="button"
                   onClick={() => {
@@ -943,7 +1125,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
                     }
                   }}
                   title="Re-analyze current camera lighting for Adaptive Auto-Grade & Histogram"
-                  className="px-2 py-1 rounded bg-[#181818]/92 hover:bg-[#282828] border border-[#3e3e3e] text-[10.5px] text-[#d6d6d6] cursor-pointer shadow-md"
+                  className="px-2.5 py-1.5 rounded-full bg-[#181818]/95 hover:bg-[#282828] border border-[#3e3e3e] text-[10.5px] text-[#dcdcdc] cursor-pointer shadow-md"
                 >
                   Analyze Lighting
                 </button>
@@ -953,18 +1135,53 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
                   disabled={busyCapturing}
                   onClick={() => {
                     const fullUrl = grabFrameDataUrl(undefined, true);
-                    if (fullUrl) onCaptureSnapshot(fullUrl);
+                    if (fullUrl) onCaptureSnapshot(fullUrl, null);
                   }}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#e34850] hover:bg-[#f2555d] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer shadow-lg transition-transform active:scale-95"
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#e34850] hover:bg-[#f2555d] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer shadow-[0_6px_18px_rgba(0,0,0,0.55)] transition-transform active:scale-95"
                 >
-                  <Aperture className="w-4 h-4" />
-                  <span>
+                  <Aperture className="w-4 h-4 shrink-0" />
+                  <span className="whitespace-nowrap">
                     {busyCapturing ? "Capturing..." : "Capture Snapshot"}
                   </span>
                 </button>
+
+                <LivePrintCluster
+                  printJob={quickPrintJob}
+                  onChangePrintJob={onChangeQuickPrintJob}
+                  busyPrinting={busyQuickPrinting || busyCapturing}
+                  disabled={busyCapturing}
+                  buttonLabel={
+                    latestShot
+                      ? `Print #${String(latestShot.shotIndex).padStart(3, "0")}`
+                      : "Print"
+                  }
+                  buttonTitle={
+                    latestShot
+                      ? `Immediately print newly captured snapshot #${String(
+                          latestShot.shotIndex
+                        ).padStart(3, "0")} (${latestShot.fileName})`
+                      : "Capture current live frame, grade + composite overlay, save to Output Folder, and print in one click"
+                  }
+                  onPrint={(job) => {
+                    if (latestShot) {
+                      onDirectPrintLatestShot(latestShot, job);
+                    } else {
+                      const fullUrl = grabFrameDataUrl(undefined, true);
+                      if (fullUrl) onCaptureSnapshot(fullUrl, job);
+                    }
+                  }}
+                  onCaptureAndPrintNew={
+                    latestShot
+                      ? (job) => {
+                          const fullUrl = grabFrameDataUrl(undefined, true);
+                          if (fullUrl) onCaptureSnapshot(fullUrl, job);
+                        }
+                      : undefined
+                  }
+                />
               </div>
 
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#75b8ff] border border-[#2f2f2f] font-medium">
+              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#75b8ff] border border-[#2f2f2f] font-medium hidden md:inline-block">
                 {liveGradeEnabled
                   ? previewLut?.gradeTitle ?? "Live LUT"
                   : `${streamDims.w}p`}
@@ -974,7 +1191,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
         )}
       </div>
 
-      {/* Live Snapshots & Tethered Shots Filmstrip */}
+      {/* Live Snapshots Filmstrip */}
       {liveFilmstrip.length > 0 && (
         <div className="px-2.5 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1">
           <div className="flex items-center justify-between text-[10px] text-[#a8a8a8]">

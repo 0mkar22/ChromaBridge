@@ -55,8 +55,10 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
   const isModified =
     fineTune.temperature !== 0 ||
     fineTune.tint !== 0 ||
+    (fineTune.brightness ?? 0) !== 0 ||
     fineTune.contrast !== 0 ||
     fineTune.vibrance !== 0 ||
+    (fineTune.sharpness ?? 0) !== 0 ||
     fineTune.shadowSat !== 0 ||
     fineTune.highlightSat !== 0;
 
@@ -127,6 +129,14 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
             onChange={(v) => onChange({ ...fineTune, tint: v })}
           />
           <SliderRow
+            label="Brightness"
+            value={fineTune.brightness ?? 0}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            onChange={(v) => onChange({ ...fineTune, brightness: v })}
+          />
+          <SliderRow
             label="Contrast"
             value={fineTune.contrast}
             min={-100}
@@ -141,6 +151,14 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
             max={100}
             defaultValue={0}
             onChange={(v) => onChange({ ...fineTune, vibrance: v })}
+          />
+          <SliderRow
+            label="Sharpness"
+            value={fineTune.sharpness ?? 0}
+            min={0}
+            max={100}
+            defaultValue={0}
+            onChange={(v) => onChange({ ...fineTune, sharpness: v })}
           />
 
           <div className="pt-1 border-t border-[#2c2c2c] grid grid-cols-2 gap-2">

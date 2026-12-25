@@ -3,24 +3,38 @@ import type { FineTuneParams } from "../types/chroma";
 const VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
 uniform int u_mirror;
-out vec2 v_uv;
+uniform int u_rotation;
+out vec2 v_screenUv;
+out vec2 v_texUv;
 
 void main() {
-  float u = a_pos.x * 0.5 + 0.5;
-  if (u_mirror == 1) {
-    u = 1.0 - u;
+  float su = a_pos.x * 0.5 + 0.5;
+  float sv = 0.5 - a_pos.y * 0.5;
+  v_screenUv = vec2(su, sv);
+
+  float mu = u_mirror == 1 ? (1.0 - su) : su;
+  if (u_rotation == 90) {
+    v_texUv = vec2(sv, 1.0 - mu);
+  } else if (u_rotation == 180) {
+    v_texUv = vec2(1.0 - mu, 1.0 - sv);
+  } else if (u_rotation == 270) {
+    v_texUv = vec2(1.0 - sv, mu);
+  } else {
+    v_texUv = vec2(mu, sv);
   }
-  v_uv = vec2(u, 0.5 - a_pos.y * 0.5);
+
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 `;
 
-// Mirrors Rust `apply_fine_tune_rgb` 1:1 so 60 FPS WebGL2 preview matches 33x33x33 .cube export
+// Mirrors Rust `apply_fine_tune_rgb` + `apply_luminance_unsharp_mask_f32` 1:1
+// so 60 FPS WebGL2 preview matches 33x33x33 .cube & full-resolution exports
 const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 precision highp sampler3D;
 
-in vec2 v_uv;
+in vec2 v_screenUv;
+in vec2 v_texUv;
 out vec4 outColor;
 
 uniform sampler2D u_image;
@@ -28,12 +42,15 @@ uniform sampler3D u_lut;
 uniform float u_lutSize;
 uniform float u_splitPos;
 uniform int u_holdBefore;
+uniform vec2 u_texelSize;
 
 uniform float u_intensity;
 uniform float u_temp;
 uniform float u_tint;
+uniform float u_brightness;
 uniform float u_contrast;
 uniform float u_vibrance;
+uniform float u_sharpness;
 uniform float u_shadowHue;
 uniform float u_shadowSat;
 uniform float u_highlightHue;
@@ -49,6 +66,15 @@ vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   c.g -= tint * 0.75;
   c.b -= temp - tint * 0.45;
 
+  // 1b. Highlight-shoulder-protected Brightness (-100..100)
+  float bright = clamp(u_brightness / 100.0, -1.0, 1.0);
+  if (abs(bright) > 0.0001) {
+    float gamma = exp(-bright * 0.42);
+    vec3 vc = clamp(c, 0.0, 1.0);
+    // Guard base >= 1e-5 so D3D11/ANGLE exp2(gamma * log2(x)) never produces NaN at 0
+    c = clamp(pow(max(vc, vec3(0.00001)), vec3(gamma)) + bright * 0.12 * (1.0 - vc * 0.55), 0.0, 1.0);
+  }
+
   // 2. Midtone-pivoted contrast
   float contrast = clamp(u_contrast / 100.0, -1.0, 1.0);
   float cFactor = 1.0 + contrast * 0.55;
@@ -59,7 +85,8 @@ vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   float shAmt = clamp(u_shadowSat / 100.0, 0.0, 1.0) * 0.16;
   if (shAmt > 0.0001) {
     float shRad = radians(u_shadowHue);
-    float shWeight = pow(1.0 - luma, 2.0) * min(4.0 * luma * (1.0 - luma) + 0.25, 1.0);
+    float invLuma = 1.0 - luma;
+    float shWeight = (invLuma * invLuma) * min(4.0 * luma * invLuma + 0.25, 1.0);
     vec3 shVec = vec3(cos(shRad), cos(shRad - 2.094395), cos(shRad + 2.094395));
     c += shVec * (shAmt * shWeight);
   }
@@ -67,7 +94,7 @@ vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   float hiAmt = clamp(u_highlightSat / 100.0, 0.0, 1.0) * 0.16;
   if (hiAmt > 0.0001) {
     float hiRad = radians(u_highlightHue);
-    float hiWeight = pow(luma, 2.0) * clamp(1.0 - max(luma - 0.98, 0.0) * 20.0, 0.2, 1.0);
+    float hiWeight = (luma * luma) * clamp(1.0 - max(luma - 0.98, 0.0) * 20.0, 0.2, 1.0);
     vec3 hiVec = vec3(cos(hiRad), cos(hiRad - 2.094395), cos(hiRad + 2.094395));
     c += hiVec * (hiAmt * hiWeight);
   }
@@ -87,23 +114,72 @@ vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   return mix(origRgb, c, clamp(u_intensity, 0.0, 1.0));
 }
 
-void main() {
-  vec3 orig = texture(u_image, v_uv).rgb;
-
-  if (u_holdBefore == 1 || v_uv.x < u_splitPos) {
-    outColor = vec4(orig, 1.0);
-    return;
-  }
-
+vec3 evalGradedRgb(vec2 uv) {
+  vec2 clampedUv = clamp(uv, 0.0, 1.0);
+  vec3 orig = texture(u_image, clampedUv).rgb;
   float scale = (u_lutSize - 1.0) / u_lutSize;
   float offset = 0.5 / u_lutSize;
   vec3 lutCoord = clamp(orig, 0.0, 1.0) * scale + offset;
   vec3 baseGraded = texture(u_lut, lutCoord).rgb;
+  return applyFineTune(baseGraded, orig);
+}
 
-  vec3 finalRgb = applyFineTune(baseGraded, orig);
+float evalGradedLuma(vec2 uv) {
+  return dot(evalGradedRgb(uv), vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+  if (u_holdBefore == 1 || v_screenUv.x < u_splitPos) {
+    vec3 orig = texture(u_image, clamp(v_texUv, 0.0, 1.0)).rgb;
+    outColor = vec4(orig, 1.0);
+    return;
+  }
+
+  vec3 finalRgb = evalGradedRgb(v_texUv);
+
+  // Spatial Post-LUT Luminance Unsharp Mask (3x3 Gaussian-weighted with soft noise coring)
+  if (u_sharpness > 0.5 && u_intensity > 0.001) {
+    vec2 stepUv = u_texelSize * 1.2;
+    float centerY = dot(finalRgb, vec3(0.2126, 0.7152, 0.0722));
+
+    float nY  = evalGradedLuma(v_texUv + vec2(0.0, -stepUv.y));
+    float sY  = evalGradedLuma(v_texUv + vec2(0.0,  stepUv.y));
+    float wY  = evalGradedLuma(v_texUv + vec2(-stepUv.x, 0.0));
+    float eY  = evalGradedLuma(v_texUv + vec2( stepUv.x, 0.0));
+    float nwY = evalGradedLuma(v_texUv + vec2(-stepUv.x, -stepUv.y));
+    float neY = evalGradedLuma(v_texUv + vec2( stepUv.x, -stepUv.y));
+    float swY = evalGradedLuma(v_texUv + vec2(-stepUv.x,  stepUv.y));
+    float seY = evalGradedLuma(v_texUv + vec2( stepUv.x,  stepUv.y));
+
+    float blurY = (
+      4.0 * centerY +
+      2.0 * (nY + sY + wY + eY) +
+      1.0 * (nwY + neY + swY + seY)
+    ) / 16.0;
+
+    float detail = centerY - blurY;
+    float core = smoothstep(0.004, 0.014, abs(detail));
+    float amount = clamp(u_sharpness / 100.0, 0.0, 1.0) * 1.35 * clamp(u_intensity, 0.0, 1.0);
+    float deltaY = detail * core * amount;
+    finalRgb = clamp(finalRgb + vec3(deltaY), 0.0, 1.0);
+  }
+
   outColor = vec4(finalRgb, 1.0);
 }
 `;
+
+function extractTexDimensions(source: TexImageSource): { w: number; h: number } {
+  if ("videoWidth" in source && source.videoWidth > 0) {
+    return { w: source.videoWidth, h: source.videoHeight };
+  }
+  if ("naturalWidth" in source && source.naturalWidth > 0) {
+    return { w: source.naturalWidth, h: source.naturalHeight };
+  }
+  return {
+    w: Math.max(1, Number((source as { width?: number }).width) || 1024),
+    h: Math.max(1, Number((source as { height?: number }).height) || 768),
+  };
+}
 
 export class WebGlLutRenderer {
   private gl: WebGL2RenderingContext;
@@ -114,6 +190,8 @@ export class WebGlLutRenderer {
   private supportsFloatLinear: boolean;
   private lutSize = 17;
   private hasImage = false;
+  private sourceW = 1024;
+  private sourceH = 768;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
 
   constructor(canvas: HTMLCanvasElement) {
@@ -222,11 +300,15 @@ export class WebGlLutRenderer {
       "u_splitPos",
       "u_holdBefore",
       "u_mirror",
+      "u_rotation",
+      "u_texelSize",
       "u_intensity",
       "u_temp",
       "u_tint",
+      "u_brightness",
       "u_contrast",
       "u_vibrance",
+      "u_sharpness",
       "u_shadowHue",
       "u_shadowSat",
       "u_highlightHue",
@@ -247,6 +329,10 @@ export class WebGlLutRenderer {
 
   public setSource(source: TexImageSource): void {
     const { gl } = this;
+    const dims = extractTexDimensions(source);
+    this.sourceW = Math.max(1, dims.w);
+    this.sourceH = Math.max(1, dims.h);
+
     gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.texImage2D(
@@ -280,12 +366,14 @@ export class WebGlLutRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     const count = size * size * size;
+    const safeUnit = (v: number) =>
+      Number.isFinite(v) ? Math.min(1.0, Math.max(0.0, v)) : 0.0;
     if (this.supportsFloatLinear) {
       const rgbaFloat = new Float32Array(count * 4);
       for (let i = 0; i < count; i++) {
-        rgbaFloat[i * 4] = flatRgb[i * 3];
-        rgbaFloat[i * 4 + 1] = flatRgb[i * 3 + 1];
-        rgbaFloat[i * 4 + 2] = flatRgb[i * 3 + 2];
+        rgbaFloat[i * 4] = safeUnit(flatRgb[i * 3]);
+        rgbaFloat[i * 4 + 1] = safeUnit(flatRgb[i * 3 + 1]);
+        rgbaFloat[i * 4 + 2] = safeUnit(flatRgb[i * 3 + 2]);
         rgbaFloat[i * 4 + 3] = 1.0;
       }
       gl.texImage3D(
@@ -333,10 +421,13 @@ export class WebGlLutRenderer {
     splitPos: number,
     holdBefore: boolean,
     fineTune: FineTuneParams,
-    mirror = false
+    mirror = false,
+    rotationDeg = 0
   ): void {
     if (!this.hasImage) return;
     const { gl } = this;
+    const normRot = ((rotationDeg % 360) + 360) % 360;
+
     gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
     gl.useProgram(this.program);
 
@@ -352,12 +443,20 @@ export class WebGlLutRenderer {
     gl.uniform1f(this.uniforms.u_splitPos, splitPos);
     gl.uniform1i(this.uniforms.u_holdBefore, holdBefore ? 1 : 0);
     gl.uniform1i(this.uniforms.u_mirror, mirror ? 1 : 0);
+    gl.uniform1i(this.uniforms.u_rotation, normRot);
+    gl.uniform2f(
+      this.uniforms.u_texelSize,
+      1.0 / this.sourceW,
+      1.0 / this.sourceH
+    );
 
     gl.uniform1f(this.uniforms.u_intensity, fineTune.intensity);
     gl.uniform1f(this.uniforms.u_temp, fineTune.temperature);
     gl.uniform1f(this.uniforms.u_tint, fineTune.tint);
+    gl.uniform1f(this.uniforms.u_brightness, fineTune.brightness ?? 0);
     gl.uniform1f(this.uniforms.u_contrast, fineTune.contrast);
     gl.uniform1f(this.uniforms.u_vibrance, fineTune.vibrance);
+    gl.uniform1f(this.uniforms.u_sharpness, fineTune.sharpness ?? 0);
     gl.uniform1f(this.uniforms.u_shadowHue, fineTune.shadowHue);
     gl.uniform1f(this.uniforms.u_shadowSat, fineTune.shadowSat);
     gl.uniform1f(this.uniforms.u_highlightHue, fineTune.highlightHue);

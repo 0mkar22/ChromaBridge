@@ -3,6 +3,7 @@ pub mod analyzer;
 pub mod lut;
 pub mod raw_decoder;
 pub mod reference_match;
+pub mod sharpen;
 
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,53 @@ impl RgbF32Image {
             data: dst,
         }
     }
+
+    /// Rotates the image clockwise by `0`, `90`, `180`, or `270` degrees.
+    pub fn rotate_cw(&self, deg: u16) -> Self {
+        match deg % 360 {
+            90 => {
+                let dst_w = self.height;
+                let dst_h = self.width;
+                let mut dst = vec![0.0f32; self.data.len()];
+                for sy in 0..self.height {
+                    for sx in 0..self.width {
+                        let dx = self.height - 1 - sy;
+                        let dy = sx;
+                        let s_idx = ((sy * self.width + sx) as usize) * 3;
+                        let d_idx = ((dy * dst_w + dx) as usize) * 3;
+                        dst[d_idx..d_idx + 3].copy_from_slice(&self.data[s_idx..s_idx + 3]);
+                    }
+                }
+                Self::new(dst_w, dst_h, dst)
+            }
+            180 => {
+                let mut dst = vec![0.0f32; self.data.len()];
+                let total = (self.width as usize) * (self.height as usize);
+                for i in 0..total {
+                    let s_idx = i * 3;
+                    let d_idx = (total - 1 - i) * 3;
+                    dst[d_idx..d_idx + 3].copy_from_slice(&self.data[s_idx..s_idx + 3]);
+                }
+                Self::new(self.width, self.height, dst)
+            }
+            270 => {
+                let dst_w = self.height;
+                let dst_h = self.width;
+                let mut dst = vec![0.0f32; self.data.len()];
+                for sy in 0..self.height {
+                    for sx in 0..self.width {
+                        let dx = sy;
+                        let dy = self.width - 1 - sx;
+                        let s_idx = ((sy * self.width + sx) as usize) * 3;
+                        let d_idx = ((dy * dst_w + dx) as usize) * 3;
+                        dst[d_idx..d_idx + 3].copy_from_slice(&self.data[s_idx..s_idx + 3]);
+                    }
+                }
+                Self::new(dst_w, dst_h, dst)
+            }
+            _ => self.clone(),
+        }
+    }
 }
 
 /// Real-time fine-tuning sliders shared identically between WebGL2 fragment shader and Rust 3D LUT baker.
@@ -147,10 +195,16 @@ pub struct FineTuneParams {
     pub temperature: f32,
     /// Green (-100) to Magenta (+100)
     pub tint: f32,
+    /// Perceptual brightness lift / recovery (-100 to +100)
+    #[serde(default)]
+    pub brightness: f32,
     /// Contrast (-100 to +100)
     pub contrast: f32,
     /// Vibrance (-100 to +100)
     pub vibrance: f32,
+    /// Spatial luminance Unsharp Mask strength (0 to 100, applied post-LUT)
+    #[serde(default)]
+    pub sharpness: f32,
     /// Shadow split-tone hue in degrees (0..360)
     pub shadow_hue: f32,
     /// Shadow split-tone strength (0..100)
@@ -167,8 +221,10 @@ impl Default for FineTuneParams {
             intensity: 1.0,
             temperature: 0.0,
             tint: 0.0,
+            brightness: 0.0,
             contrast: 0.0,
             vibrance: 0.0,
+            sharpness: 0.0,
             shadow_hue: 210.0,
             shadow_sat: 0.0,
             highlight_hue: 40.0,
@@ -310,6 +366,19 @@ pub fn apply_fine_tune_rgb(base_graded: [f32; 3], original: [f32; 3], ft: &FineT
     g -= tint * 0.75;
     b -= temp - tint * 0.45;
 
+    // 1b. Highlight-shoulder-protected Brightness (-100..100)
+    let bright = (ft.brightness / 100.0).clamp(-1.0, 1.0);
+    if bright.abs() > 0.0001 {
+        let gamma = (-bright * 0.42).exp();
+        let apply_b = |v: f32| -> f32 {
+            let vc = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            (vc.max(1e-5).powf(gamma) + bright * 0.12 * (1.0 - vc * 0.55)).clamp(0.0, 1.0)
+        };
+        r = apply_b(r);
+        g = apply_b(g);
+        b = apply_b(b);
+    }
+
     // 2. Midtone-pivoted S-contrast (-100..100)
     let contrast = (ft.contrast / 100.0).clamp(-1.0, 1.0);
     let c_factor = 1.0 + contrast * 0.55;
@@ -360,9 +429,9 @@ pub fn apply_fine_tune_rgb(base_graded: [f32; 3], original: [f32; 3], ft: &FineT
         b = l + (b - l) * boost;
     }
 
-    r = r.clamp(0.0, 1.0);
-    g = g.clamp(0.0, 1.0);
-    b = b.clamp(0.0, 1.0);
+    r = if r.is_finite() { r.clamp(0.0, 1.0) } else { original[0].clamp(0.0, 1.0) };
+    g = if g.is_finite() { g.clamp(0.0, 1.0) } else { original[1].clamp(0.0, 1.0) };
+    b = if b.is_finite() { b.clamp(0.0, 1.0) } else { original[2].clamp(0.0, 1.0) };
 
     // 5. Global Intensity blend against original ungraded RGB
     let alpha = ft.intensity.clamp(0.0, 1.0);

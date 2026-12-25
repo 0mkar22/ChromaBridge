@@ -77,6 +77,7 @@ pub fn run() {
             commands::delete_overlay_preset,
             commands::list_printers,
             commands::print_image,
+            commands::detect_frame_auto_rotation,
             commands::list_usb_cameras,
             commands::process_camera_snapshot,
             commands::list_tether_cameras,

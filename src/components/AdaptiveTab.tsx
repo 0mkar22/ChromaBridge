@@ -14,7 +14,11 @@ interface AdaptiveTabProps {
   busyAi: boolean;
   hasImage: boolean;
   hasApiKey: boolean;
-  onSelectStyle: (style: AdaptiveStyle, recommendedSkin?: number) => void;
+  onSelectStyle: (
+    style: AdaptiveStyle,
+    recommendedSkin?: number,
+    recommendedSharpness?: number
+  ) => void;
   onChangeSkinProtection: (val: number) => void;
   onRunAiVision: () => void;
   onOpenSettings: () => void;
@@ -83,7 +87,11 @@ export const AdaptiveTab: React.FC<AdaptiveTabProps> = ({
               key={card.style}
               type="button"
               onClick={() =>
-                onSelectStyle(card.style, card.recommendedSkinProtection)
+                onSelectStyle(
+                  card.style,
+                  card.recommendedSkinProtection,
+                  card.recommendedSharpness
+                )
               }
               className={`text-left p-2 rounded border transition-colors cursor-pointer ${
                 active

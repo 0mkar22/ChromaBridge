@@ -2,6 +2,17 @@ use super::{apply_fine_tune_rgb, FineTuneParams, RgbF32Image};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 
+#[inline]
+fn sanitize_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else if fallback.is_finite() {
+        fallback.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// 3D Look-Up Table stored in Adobe `.cube` / WebGL2 `TEXTURE_3D` order:
 /// `R` varies fastest (`0..size`), `G` middle (`0..size`), `B` slowest (`0..size`).
 /// Index formula: `(b * size + g) * size + r`.
@@ -45,9 +56,9 @@ impl Lut3D {
                 let rgb = [(r as f32) / denom, (g as f32) / denom, (b as f32) / denom];
                 let out = op(rgb);
                 [
-                    out[0].clamp(0.0, 1.0),
-                    out[1].clamp(0.0, 1.0),
-                    out[2].clamp(0.0, 1.0),
+                    sanitize_unit(out[0], rgb[0]),
+                    sanitize_unit(out[1], rgb[1]),
+                    sanitize_unit(out[2], rgb[2]),
                 ]
             })
             .collect();
@@ -74,7 +85,12 @@ impl Lut3D {
                     let idx = (b * size + g) * size + r;
                     let base = self.data[idx];
                     let orig = [rf, gf, bf];
-                    data.push(apply_fine_tune_rgb(base, orig, &effective_ft));
+                    let baked = apply_fine_tune_rgb(base, orig, &effective_ft);
+                    data.push([
+                        sanitize_unit(baked[0], orig[0]),
+                        sanitize_unit(baked[1], orig[1]),
+                        sanitize_unit(baked[2], orig[2]),
+                    ]);
                 }
             }
         }
@@ -125,7 +141,7 @@ impl Lut3D {
             let c0 = c00 + (c10 - c00) * fg;
             let c1 = c01 + (c11 - c01) * fg;
 
-            out[ch] = (c0 + (c1 - c0) * fb).clamp(0.0, 1.0);
+            out[ch] = sanitize_unit(c0 + (c1 - c0) * fb, rgb[ch]);
         }
         out
     }

@@ -25,6 +25,16 @@ pub struct ImageDiagnostics {
     pub dynamic_range_stops: f32,
     pub shadow_clip_pct: f32,
     pub highlight_clip_pct: f32,
+    #[serde(default)]
+    pub brightness_score: f32,
+    #[serde(default)]
+    pub shadow_headroom_pct: f32,
+    #[serde(default)]
+    pub highlight_headroom_pct: f32,
+    #[serde(default)]
+    pub sharpness_score: f32,
+    #[serde(default)]
+    pub noise_estimate: f32,
     pub lab_mean_a: f32,
     pub lab_mean_b: f32,
     pub neutral_cast_a: f32,
@@ -142,6 +152,11 @@ pub fn analyze_image(img: &RgbF32Image) -> ImageDiagnostics {
     let shadow_clip_pct = ((shadow_clipped as f64 / n) * 100.0) as f32;
     let highlight_clip_pct = ((highlight_clipped as f64 / n) * 100.0) as f32;
 
+    let brightness_score = mean_luma.clamp(0.0, 100.0);
+    let shadow_headroom_pct = p1_luma.clamp(0.0, 100.0);
+    let highlight_headroom_pct = (100.0 - p99_luma).clamp(0.0, 100.0);
+    let (sharpness_score, noise_estimate) = compute_acutance_and_noise(img);
+
     let cast_description = describe_color_cast(neutral_cast_a, neutral_cast_b);
     let dominant_palette = extract_kmeans_palette(&lab_samples, 5);
 
@@ -169,6 +184,11 @@ pub fn analyze_image(img: &RgbF32Image) -> ImageDiagnostics {
         dynamic_range_stops,
         shadow_clip_pct,
         highlight_clip_pct,
+        brightness_score,
+        shadow_headroom_pct,
+        highlight_headroom_pct,
+        sharpness_score,
+        noise_estimate,
         lab_mean_a,
         lab_mean_b,
         neutral_cast_a,
@@ -190,6 +210,83 @@ fn percentile_from_hist(hist: &[u32; 256], total: usize, q: f32) -> f32 {
         }
     }
     100.0
+}
+
+/// Computes `(sharpness_score, noise_estimate)` in `[0.0, 100.0]` using 3x3 Laplacian variance
+/// on perceptual luminance (normalized to `max_edge <= 384`), separating true structural edge acutance
+/// from flat-area high-frequency sensor noise.
+fn compute_acutance_and_noise(img: &RgbF32Image) -> (f32, f32) {
+    let probe = img.downsample_max_edge(384);
+    let w = probe.width as usize;
+    let h = probe.height as usize;
+    if w < 3 || h < 3 {
+        return (50.0, 0.0);
+    }
+
+    let mut y_plane = Vec::with_capacity(w * h);
+    for px in probe.data.chunks_exact(3) {
+        y_plane.push((0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).clamp(0.0, 1.0));
+    }
+
+    let mut count = 0usize;
+    let mut sum_lap = 0.0f64;
+    let mut sum_lap_sq = 0.0f64;
+    let mut flat_hist = [0u32; 128];
+    let mut flat_count = 0usize;
+
+    for y in 1..(h - 1) {
+        let r_prev = (y - 1) * w;
+        let r_curr = y * w;
+        let r_next = (y + 1) * w;
+        for x in 1..(w - 1) {
+            let c = y_plane[r_curr + x];
+            let left = y_plane[r_curr + x - 1];
+            let right = y_plane[r_curr + x + 1];
+            let up = y_plane[r_prev + x];
+            let down = y_plane[r_next + x];
+
+            let lap = 4.0 * c - left - right - up - down;
+            sum_lap += lap as f64;
+            sum_lap_sq += (lap as f64) * (lap as f64);
+            count += 1;
+
+            let grad = (right - left).abs() + (down - up).abs();
+            if grad < 0.045 {
+                let bin = ((lap.abs() / 0.12) * 127.0).round().clamp(0.0, 127.0) as usize;
+                flat_hist[bin] += 1;
+                flat_count += 1;
+            }
+        }
+    }
+
+    if count == 0 {
+        return (50.0, 0.0);
+    }
+
+    let mean = sum_lap / (count as f64);
+    let var_lap = (sum_lap_sq / (count as f64) - mean * mean).max(0.0);
+
+    // Median absolute Laplacian in low-gradient regions estimates high-ISO grain
+    let mut mad_flat = 0.0f64;
+    if flat_count > 16 {
+        let half = (flat_count / 2) as u32;
+        let mut acc = 0u32;
+        for (i, &c) in flat_hist.iter().enumerate() {
+            acc += c;
+            if acc >= half {
+                mad_flat = ((i as f64) / 127.0) * 0.12;
+                break;
+            }
+        }
+    }
+
+    let noise_std = mad_flat * 1.4826;
+    let clean_var = (var_lap - noise_std * noise_std).max(0.0);
+    let clean_std = clean_var.sqrt() as f32;
+
+    let sharpness_score = ((clean_std / 0.11).powf(0.72) * 100.0).clamp(0.0, 100.0);
+    let noise_estimate = ((mad_flat as f32) * 1600.0).clamp(0.0, 100.0);
+    (sharpness_score, noise_estimate)
 }
 
 fn describe_color_cast(ca: f32, cb: f32) -> String {
@@ -359,5 +456,45 @@ mod tests {
         assert!(diag.skin_pixel_pct > 30.0);
         let hist_sum: u32 = diag.histogram_luma.iter().sum();
         assert_eq!(hist_sum, 32 * 32);
+    }
+
+    #[test]
+    fn test_analyzer_brightness_and_laplacian_sharpness_scoring() {
+        let w = 48u32;
+        let h = 48u32;
+
+        // 1. Soft / blurry low-brightness gradient image
+        let mut soft_data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = 0.12 + 0.10 * ((x + y) as f32 / ((w + h) as f32));
+                soft_data.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let soft_diag = analyze_image(&RgbF32Image::new(w, h, soft_data));
+
+        // 2. Crisp high-acutance high-brightness grid image
+        let mut crisp_data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let cell = ((x / 4) + (y / 4)) % 2 == 0;
+                let v = if cell { 0.82 } else { 0.38 };
+                crisp_data.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let crisp_diag = analyze_image(&RgbF32Image::new(w, h, crisp_data));
+
+        assert!(
+            crisp_diag.brightness_score > soft_diag.brightness_score + 30.0,
+            "expected crisp bright frame ({}) > dark soft frame ({})",
+            crisp_diag.brightness_score,
+            soft_diag.brightness_score
+        );
+        assert!(
+            crisp_diag.sharpness_score > soft_diag.sharpness_score + 40.0,
+            "expected crisp frame sharpness ({}) >> blurry gradient sharpness ({})",
+            crisp_diag.sharpness_score,
+            soft_diag.sharpness_score
+        );
     }
 }

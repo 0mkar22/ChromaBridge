@@ -45,6 +45,20 @@ pub struct AdaptiveProposal {
     pub subtitle: String,
     pub rationale: String,
     pub recommended_skin_protection: f32,
+    #[serde(default)]
+    pub recommended_brightness: f32,
+    #[serde(default)]
+    pub recommended_sharpness: f32,
+}
+
+fn compute_adaptive_sharpness_rec(diag: &ImageDiagnostics, scale: f32) -> f32 {
+    let base = if diag.sharpness_score < 50.0 {
+        ((50.0 - diag.sharpness_score) * 0.60).clamp(4.0, 28.0)
+    } else {
+        4.0
+    };
+    let noise_atten = 1.0 - (diag.noise_estimate / 65.0).clamp(0.0, 0.85);
+    (base * noise_atten * scale).round().clamp(0.0, 28.0)
 }
 
 pub fn build_adaptive_proposals(
@@ -72,26 +86,47 @@ pub fn build_adaptive_proposals(
         .map(|s| s.hex.as_str())
         .unwrap_or("#808080");
 
+    let shp_clean = compute_adaptive_sharpness_rec(diag, 1.0);
+    let shp_cinema = compute_adaptive_sharpness_rec(diag, 0.85);
+    let shp_film = compute_adaptive_sharpness_rec(diag, 0.35);
+
+    let exposure_note = if diag.brightness_score < 40.0 {
+        format!(" Lifts dark exposure (Bri {:.0}).", diag.brightness_score)
+    } else if diag.brightness_score > 67.0 {
+        format!(" Recovers bright exposure (Bri {:.0}).", diag.brightness_score)
+    } else {
+        String::new()
+    };
+    let sharp_note = if shp_clean >= 10.0 {
+        format!(" Adds +{:.0} acutance for soft focus.", shp_clean)
+    } else {
+        String::new()
+    };
+
     vec![
         AdaptiveProposal {
             style: AdaptiveStyle::AutoBalance,
             title: "Auto Balance".to_string(),
             subtitle: format!("Neutralize cast & optimize {:.1} EV{}", diag.dynamic_range_stops, scene_tag),
             rationale: format!(
-                "Corrects {} (a* {:+.1}, b* {:+.1}) and anchors P1/P99 contrast.",
-                diag.cast_description, diag.neutral_cast_a, diag.neutral_cast_b
+                "Corrects {} (a* {:+.1}, b* {:+.1}) and anchors P1/P99 contrast.{}{}",
+                diag.cast_description, diag.neutral_cast_a, diag.neutral_cast_b, exposure_note, sharp_note
             ),
             recommended_skin_protection: skin_rec,
+            recommended_brightness: 0.0,
+            recommended_sharpness: shp_clean,
         },
         AdaptiveProposal {
             style: AdaptiveStyle::CinematicComplementary,
             title: "Cinematic Complementary".to_string(),
             subtitle: format!("Complementary split-tone vs {}{}", dominant_hex, scene_tag),
             rationale: format!(
-                "Steers shadows opposite dominant scene hue while protecting {:.0}% detected skin.",
-                diag.skin_pixel_pct
+                "Steers shadows opposite dominant scene hue while protecting {:.0}% detected skin.{}",
+                diag.skin_pixel_pct, exposure_note
             ),
             recommended_skin_protection: skin_rec.max(65.0),
+            recommended_brightness: 0.0,
+            recommended_sharpness: shp_cinema,
         },
         AdaptiveProposal {
             style: AdaptiveStyle::FilmEmulation,
@@ -103,17 +138,26 @@ pub fn build_adaptive_proposals(
                     diag.highlight_clip_pct
                 )
             } else {
-                "Analog print S-curve with lifted matte shadows and subtle warm mid-highs.".to_string()
+                format!(
+                    "Analog print S-curve with lifted matte shadows and subtle warm mid-highs.{}",
+                    exposure_note
+                )
             },
             recommended_skin_protection: skin_rec.max(55.0),
+            recommended_brightness: 0.0,
+            recommended_sharpness: shp_film,
         },
         AdaptiveProposal {
             style: AdaptiveStyle::MoodyEditorial,
             title: "Moody / Editorial".to_string(),
             subtitle: format!("Controlled chroma & deep midtones{}", scene_tag),
-            rationale: "Attenuates secondary background saturation while retaining key focal accents."
-                .to_string(),
+            rationale: format!(
+                "Attenuates secondary background saturation while retaining key focal accents.{}",
+                sharp_note
+            ),
             recommended_skin_protection: skin_rec.max(70.0),
+            recommended_brightness: 0.0,
+            recommended_sharpness: shp_cinema,
         },
     ]
 }
@@ -154,6 +198,22 @@ pub fn generate_adaptive_base_lut(
     let ai_contrast = ai.map(|a| (a.contrast_offset * 0.01).clamp(-0.2, 0.2)).unwrap_or(0.0);
     let ai_sat = ai.map(|a| a.saturation_scale.clamp(0.75, 1.25)).unwrap_or(1.0);
 
+    // Adaptive brightness lift / highlight recovery anchored to headroom
+    let eff_bright = if diag.brightness_score > 0.1 {
+        diag.brightness_score
+    } else {
+        diag.mean_luma
+    };
+    let auto_bright_l = if eff_bright < 42.0 {
+        let lift = (42.0 - eff_bright) * 0.24;
+        let max_safe = (diag.highlight_headroom_pct * 0.8 + 2.5).clamp(2.5, 7.5);
+        lift.min(max_safe)
+    } else if eff_bright > 66.0 {
+        -((eff_bright - 66.0) * 0.20).clamp(0.0, 6.0)
+    } else {
+        0.0
+    };
+
     Lut3D::from_operator(size, move |rgb| {
         let orig_lab = srgb_to_lab(rgb[0], rgb[1], rgb[2]);
         let mut l = orig_lab[0];
@@ -163,7 +223,7 @@ pub fn generate_adaptive_base_lut(
         let w_skin = skin_tone_weight(orig_lab[0], orig_lab[1], orig_lab[2]) * skin_prot;
         let ln = (l / 100.0).clamp(0.0, 1.0);
         // Taper color shifts at pure black/white to prevent clipping tint casts
-        let mid_envelope = (4.0 * ln * (1.0 - ln)).powf(0.45);
+        let mid_envelope = (4.0 * ln * (1.0 - ln)).max(0.0).powf(0.45);
 
         match style {
             AdaptiveStyle::AutoBalance => {
@@ -193,7 +253,7 @@ pub fn generate_adaptive_base_lut(
 
                 // Complementary shadow push & warm-key highlight push
                 let shadow_w = (1.0 - ln).powi(2) * (1.0 - 0.2 * (1.0 - ln)) * (1.0 - 0.8 * w_skin);
-                let highlight_w = ln.powi(2) * (1.0 - ln).powf(0.35) * (1.0 - 0.55 * w_skin);
+                let highlight_w = ln.powi(2) * (1.0 - ln).max(0.0).powf(0.35) * (1.0 - 0.55 * w_skin);
 
                 let sh_strength = 9.5f32;
                 let hi_strength = 6.5f32;
@@ -219,7 +279,7 @@ pub fn generate_adaptive_base_lut(
 
                 // Subtle cooling in deep shadows + warm halation in upper midtones
                 let sh_w = (1.0 - ln).powi(2) * mid_envelope * (1.0 - 0.7 * w_skin);
-                let hi_w = ln.powf(1.4) * (1.0 - ln).powf(0.4) * (1.0 - 0.45 * w_skin);
+                let hi_w = ln.max(0.0).powf(1.4) * (1.0 - ln).max(0.0).powf(0.4) * (1.0 - 0.45 * w_skin);
                 a += -1.8 * sh_w + (2.6 + ai_da) * hi_w + cast_corr_a * 0.3 * mid_envelope;
                 b += -3.4 * sh_w + (5.2 + ai_db) * hi_w + cast_corr_b * 0.3 * mid_envelope;
 
@@ -231,13 +291,13 @@ pub fn generate_adaptive_base_lut(
             }
             AdaptiveStyle::MoodyEditorial => {
                 // Deeper lower-midtones, restrained highlights
-                let moody_l = smooth_s_curve(ln.powf(1.08), 0.26 + ai_contrast);
+                let moody_l = smooth_s_curve(ln.max(0.0).powf(1.08), 0.26 + ai_contrast);
                 l = 2.2 + moody_l * 94.5;
 
                 // Attenuate chroma on background hues while keeping focal dominant hue & skin intact
                 let px_hue = b.atan2(a);
                 let hue_cos = (px_hue - dom_hue).cos(); // +1 near dominant hue, -1 opposite
-                let accent_keep = ((hue_cos + 1.0) * 0.5).powf(1.6); // 0..1
+                let accent_keep = ((hue_cos + 1.0) * 0.5).max(0.0).powf(1.6); // 0..1
                 let keep = accent_keep.max(w_skin);
                 let chroma_scale = (0.62 + 0.40 * keep) * ai_sat;
 
@@ -250,6 +310,20 @@ pub fn generate_adaptive_base_lut(
         if w_skin > 0.01 {
             a = a * (1.0 - 0.65 * w_skin) + orig_lab[1] * (0.65 * w_skin);
             b = b * (1.0 - 0.65 * w_skin) + orig_lab[2] * (0.65 * w_skin);
+        }
+
+        // Apply scene-adaptive brightness lift/recovery smoothly across shadows & midtones
+        // NOTE: Use non-negative parabola `(4 * l_norm * (1 - l_norm)).max(0.0)` instead of `(PI * l_norm).sin()`
+        // because `f32::consts::PI > π` makes `(PI * 1.0_f32).sin()` negative (-8.74e-8), causing `.powf(0.75)` -> NaN on pure white!
+        if auto_bright_l.abs() > 0.05 {
+            let style_weight = match style {
+                AdaptiveStyle::AutoBalance => 1.0,
+                AdaptiveStyle::CinematicComplementary | AdaptiveStyle::FilmEmulation => 0.75,
+                AdaptiveStyle::MoodyEditorial => 0.45,
+            };
+            let l_norm = (l / 100.0).clamp(0.0, 1.0);
+            let env = (4.0 * l_norm * (1.0 - l_norm)).max(0.0).powf(0.75);
+            l += auto_bright_l * style_weight * env;
         }
 
         lab_to_srgb(l.clamp(0.0, 100.0), a, b)
@@ -335,4 +409,69 @@ pub fn query_gemini_vision(
 
     serde_json::from_str::<AiVisionRefinement>(text)
         .map_err(|e| format!("Invalid Gemini schema payload: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color_engine::analyzer::analyze_image;
+    use crate::color_engine::{FineTuneParams, RgbF32Image};
+
+    #[test]
+    fn test_pure_white_and_highlights_never_turn_black_or_nan() {
+        // Test dark (underexposed -> triggers +auto_bright_l), mid, and bright (overexposed -> triggers -auto_bright_l) scenes
+        for &scene_val in &[0.18_f32, 0.50, 0.85] {
+            let img = RgbF32Image::new(16, 16, vec![scene_val; 16 * 16 * 3]);
+            let diag = analyze_image(&img);
+
+            for style in [
+                AdaptiveStyle::AutoBalance,
+                AdaptiveStyle::CinematicComplementary,
+                AdaptiveStyle::FilmEmulation,
+                AdaptiveStyle::MoodyEditorial,
+            ] {
+                let base_lut = generate_adaptive_base_lut(17, style, 75.0, &diag, None);
+                let ft = FineTuneParams {
+                    brightness: 25.0,
+                    contrast: 15.0,
+                    shadow_sat: 30.0,
+                    highlight_sat: 25.0,
+                    ..FineTuneParams::default()
+                };
+                let baked = base_lut.bake_with_fine_tune(&ft, true);
+
+                for vertex in &baked.data {
+                    for &ch in vertex {
+                        assert!(
+                            ch.is_finite() && (0.0..=1.0).contains(&ch),
+                            "non-finite or out-of-range LUT vertex {:?} for {:?}",
+                            vertex,
+                            style
+                        );
+                    }
+                }
+
+                // Pure white [1, 1, 1] and near-white [0.96, 0.98, 1.0] must remain bright white (never NaN -> 0 black!)
+                for white_px in [[1.0_f32, 1.0, 1.0], [0.96, 0.98, 1.0], [0.99, 0.99, 0.99]] {
+                    let graded = baked.sample_trilinear(white_px);
+                    for &ch in &graded {
+                        assert!(
+                            ch.is_finite() && ch > 0.85,
+                            "white pixel {:?} turned dark {:?} under {:?} (scene={})",
+                            white_px,
+                            graded,
+                            style,
+                            scene_val
+                        );
+                    }
+                }
+
+                // Pure black [0, 0, 0] must also remain finite
+                let black_graded = baked.sample_trilinear([0.0, 0.0, 0.0]);
+                for &ch in &black_graded {
+                    assert!(ch.is_finite() && (0.0..=0.35).contains(&ch));
+                }
+            }
+        }
+    }
 }

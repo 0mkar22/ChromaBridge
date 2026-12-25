@@ -24,6 +24,11 @@ export interface ImageDiagnostics {
   dynamicRangeStops: number;
   shadowClipPct: number;
   highlightClipPct: number;
+  brightnessScore?: number;
+  shadowHeadroomPct?: number;
+  highlightHeadroomPct?: number;
+  sharpnessScore?: number;
+  noiseEstimate?: number;
   labMeanA: number;
   labMeanB: number;
   neutralCastA: number;
@@ -40,6 +45,8 @@ export interface AdaptiveProposal {
   subtitle: string;
   rationale: string;
   recommendedSkinProtection: number;
+  recommendedBrightness?: number;
+  recommendedSharpness?: number;
 }
 
 export interface AiVisionRefinement {
@@ -112,8 +119,10 @@ export interface FineTuneParams {
   intensity: number; // 0.0 .. 1.0
   temperature: number; // -100 .. 100
   tint: number; // -100 .. 100
+  brightness: number; // -100 .. 100
   contrast: number; // -100 .. 100
   vibrance: number; // -100 .. 100
+  sharpness: number; // 0 .. 100 (spatial post-LUT luminance USM)
   shadowHue: number; // 0 .. 360
   shadowSat: number; // 0 .. 100
   highlightHue: number; // 0 .. 360
@@ -124,8 +133,10 @@ export const DEFAULT_FINE_TUNE: FineTuneParams = {
   intensity: 1.0,
   temperature: 0,
   tint: 0,
+  brightness: 0,
   contrast: 0,
   vibrance: 0,
+  sharpness: 0,
   shadowHue: 210,
   shadowSat: 0,
   highlightHue: 40,
@@ -303,6 +314,7 @@ export interface LiveCaptureDynamicSettings {
   jpegQuality: number;
   autoPrint: boolean;
   printConfig: PrintJobConfig | null;
+  manualRotationDeg?: number;
 }
 
 export interface LiveCaptureStartRequest {

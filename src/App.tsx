@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ImageDown, Layers, RefreshCw } from "lucide-react";
 import { chromaApi } from "./lib/tauriClient";
 import { TopToolbar } from "./components/TopToolbar";
@@ -34,6 +34,7 @@ import {
   type OverlayConfig,
   type OverlayPresetMeta,
   type OverlayVisualAssets,
+  type PaperSizePreset,
   type PhotoshopStatus,
   type PreviewLutPayload,
   type PrintJobConfig,
@@ -217,6 +218,10 @@ export const App: React.FC = () => {
     orientation: "auto",
     copies: 1,
   });
+  const [liveAutoRotate, setLiveAutoRotate] = useState<boolean>(true);
+  const [liveManualRotationDeg, setLiveManualRotationDeg] = useState<number>(0);
+  const [busyQuickPrinting, setBusyQuickPrinting] = useState<boolean>(false);
+  const pendingTetherPrintJobRef = useRef<PrintJobConfig | null>(null);
   const [detectingFileName, setDetectingFileName] = useState<string | null>(
     null
   );
@@ -288,10 +293,20 @@ export const App: React.FC = () => {
         setSettings(s);
         if (s.lastLiveWatchDir) setLiveWatchDir(s.lastLiveWatchDir);
         if (s.lastLiveOutputDir) setLiveOutputDir(s.lastLiveOutputDir);
-        if (s.lastPrinterName) {
+        if (s.lastPrinterName || s.lastPaperSize) {
           setLiveAutoPrintJob((prev) => ({
             ...prev,
-            printerName: s.lastPrinterName,
+            printerName: s.lastPrinterName || prev.printerName,
+            paperSize: ([
+              "4x6",
+              "5x7",
+              "6x8",
+              "a4",
+              "letter",
+              "printer_default",
+            ].includes(s.lastPaperSize)
+              ? s.lastPaperSize
+              : prev.paperSize) as PaperSizePreset,
           }));
         }
       })
@@ -434,6 +449,7 @@ export const App: React.FC = () => {
       jpegQuality: liveJpegQuality,
       autoPrint: liveAutoPrint,
       printConfig: liveAutoPrint ? liveAutoPrintJob : null,
+      manualRotationDeg: liveManualRotationDeg,
     }),
     [
       activeGradeSpec,
@@ -444,8 +460,16 @@ export const App: React.FC = () => {
       liveJpegQuality,
       liveAutoPrint,
       liveAutoPrintJob,
+      liveManualRotationDeg,
     ]
   );
+
+  const liveDynamicSettingsRef = useRef<LiveCaptureDynamicSettings>(
+    currentLiveDynamicSettings
+  );
+  liveDynamicSettingsRef.current = currentLiveDynamicSettings;
+  const liveOutputDirRef = useRef<string>(liveOutputDir);
+  liveOutputDirRef.current = liveOutputDir;
 
   // Sync dynamic settings live to active background camera watcher & USB PTP tether session whenever tweaked
   useEffect(() => {
@@ -519,6 +543,59 @@ export const App: React.FC = () => {
             60
           )
         );
+
+        // If a one-click USB Tether Capture & Print was requested while in Preview-First mode, save & print now!
+        if (!ev.autoSaveQueued && pendingTetherPrintJobRef.current) {
+          const queuedJob = pendingTetherPrintJobRef.current;
+          pendingTetherPrintJobRef.current = null;
+          setBusyQuickPrinting(true);
+          const outDir = liveOutputDirRef.current.trim();
+          const dyn = liveDynamicSettingsRef.current;
+          (async () => {
+            try {
+              let savedPath: string | null = null;
+              if (outDir) {
+                const savedRes = await chromaApi.saveLivePhoto(
+                  ev.sourcePath,
+                  outDir,
+                  ev.shotIndex,
+                  { ...dyn, autoPrint: false }
+                );
+                savedPath = savedRes.savedPath;
+                setLiveFilmstrip((prev) =>
+                  prev.map((it) =>
+                    it.shotIndex === ev.shotIndex
+                      ? {
+                          ...it,
+                          status: "saved",
+                          savedPath: savedRes.savedPath,
+                          cleanPath: savedRes.cleanPath,
+                        }
+                      : it
+                  )
+                );
+              }
+              await chromaApi.printImage({
+                alreadyRenderedPath: savedPath,
+                sourcePath: ev.sourcePath,
+                grade: dyn.grade,
+                fineTune: dyn.fineTune,
+                overlay: dyn.overlay,
+                printJob: queuedJob,
+              });
+              setLiveFilmstrip((prev) =>
+                prev.map((it) =>
+                  it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
+                )
+              );
+              showToast(`Printed to ${queuedJob.printerName}`);
+            } catch (err) {
+              showToast(String(err), true);
+            } finally {
+              setBusyQuickPrinting(false);
+            }
+          })();
+        }
       })
     );
 
@@ -536,9 +613,37 @@ export const App: React.FC = () => {
               : it
           )
         );
-        showToast(
-          `Auto-saved #${String(ev.shotIndex).padStart(3, "0")} to Output Folder`
-        );
+
+        if (pendingTetherPrintJobRef.current) {
+          const queuedJob = pendingTetherPrintJobRef.current;
+          pendingTetherPrintJobRef.current = null;
+          setBusyQuickPrinting(true);
+          showToast(`Sending to ${queuedJob.printerName}...`);
+          const dyn = liveDynamicSettingsRef.current;
+          chromaApi
+            .printImage({
+              alreadyRenderedPath: ev.savedPath,
+              sourcePath: ev.sourcePath,
+              grade: dyn.grade,
+              fineTune: dyn.fineTune,
+              overlay: dyn.overlay,
+              printJob: queuedJob,
+            })
+            .then(() => {
+              setLiveFilmstrip((prev) =>
+                prev.map((it) =>
+                  it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
+                )
+              );
+              showToast(`Printed to ${queuedJob.printerName}`);
+            })
+            .catch((err) => showToast(String(err), true))
+            .finally(() => setBusyQuickPrinting(false));
+        } else {
+          showToast(
+            `Auto-saved #${String(ev.shotIndex).padStart(3, "0")} to Output Folder`
+          );
+        }
       })
     );
 
@@ -966,6 +1071,7 @@ export const App: React.FC = () => {
       });
       setInspectingStillWhileLive(false);
       setDetectingFileName(null);
+      setLiveManualRotationDeg(0);
       showToast("USB camera disconnected");
     }
   };
@@ -997,6 +1103,7 @@ export const App: React.FC = () => {
   const handleDisconnectCameraFeed = () => {
     setActiveFeedSelection(null);
     setInspectingStillWhileLive(false);
+    setLiveManualRotationDeg(0);
     showToast("Camera feed disconnected");
   };
 
@@ -1014,13 +1121,21 @@ export const App: React.FC = () => {
   );
 
   const handleCaptureLiveSnapshot = useCallback(
-    async (fullResDataUrl: string) => {
+    async (
+      fullResDataUrl: string,
+      printOverride: PrintJobConfig | null = null
+    ) => {
       setBusyCapturingSnapshot(true);
+      if (printOverride) {
+        setBusyQuickPrinting(true);
+        showToast(`Sending to ${printOverride.printerName}...`);
+      }
       const nextIdx = Math.max(snapshotCounter, liveStatus.shotsCaptured) + 1;
       setSnapshotCounter(nextIdx);
       const fileName = `LiveSnap_${String(nextIdx).padStart(4, "0")}.jpg`;
       const shouldAutoSave =
-        liveBehavior === "auto_grade_and_save" && Boolean(liveOutputDir.trim());
+        (liveBehavior === "auto_grade_and_save" || Boolean(printOverride)) &&
+        Boolean(liveOutputDir.trim());
 
       try {
         const res = await chromaApi.processCameraSnapshot({
@@ -1030,6 +1145,7 @@ export const App: React.FC = () => {
           autoSave: shouldAutoSave,
           shotIndex: nextIdx,
           settings: currentLiveDynamicSettings,
+          printOverride,
         });
 
         setLoadedImage(res.imagePayload);
@@ -1051,14 +1167,23 @@ export const App: React.FC = () => {
         };
         setLiveFilmstrip((prev) => [filmItem, ...prev].slice(0, 60));
 
+        if (printOverride) {
+          setSettings((prev) => ({
+            ...prev,
+            lastPrinterName: printOverride.printerName,
+            lastPaperSize: printOverride.paperSize,
+          }));
+        }
+
         if (res.printError) {
-          showToast(
-            `Snapshot saved, but Auto-Print failed: ${res.printError}`,
-            true
-          );
+          showToast(`Print failed: ${res.printError}`, true);
         } else if (res.printed) {
           showToast(
-            `Captured, saved & printed #${String(res.shotIndex).padStart(3, "0")}`
+            `Printed #${String(res.shotIndex).padStart(3, "0")} to ${
+              printOverride?.printerName ??
+              currentLiveDynamicSettings.printConfig?.printerName ??
+              "printer"
+            }`
           );
         } else if (res.savedPath) {
           showToast(
@@ -1076,6 +1201,9 @@ export const App: React.FC = () => {
         showToast(String(err), true);
       } finally {
         setBusyCapturingSnapshot(false);
+        if (printOverride) {
+          setBusyQuickPrinting(false);
+        }
       }
     },
     [
@@ -1087,6 +1215,137 @@ export const App: React.FC = () => {
       showToast,
     ]
   );
+
+  const hasAnyActiveOverlay = Boolean(
+    (overlayConfig.enableFrame &&
+      (overlayConfig.landscapeFramePath || overlayConfig.portraitFramePath)) ||
+      (overlayConfig.enableLogo && overlayConfig.logoPath) ||
+      (overlayConfig.enableQr && overlayConfig.qrUrlTemplate.trim())
+  );
+
+  // Silent one-click direct print for an existing Live Cam shot (saving to Output Folder first if still pending)
+  const handleDirectPrintLiveShot = useCallback(
+    async (item: LiveFilmstripItem, job: PrintJobConfig) => {
+      if (!job.printerName.trim()) {
+        showToast("Select a printer in Quick Print settings first.", true);
+        return;
+      }
+      setBusyQuickPrinting(true);
+      showToast(`Sending to ${job.printerName}...`);
+      try {
+        let renderedPath = item.savedPath;
+        if (!renderedPath && liveOutputDir.trim()) {
+          const savedRes = await chromaApi.saveLivePhoto(
+            item.sourcePath,
+            liveOutputDir.trim(),
+            item.shotIndex,
+            { ...currentLiveDynamicSettings, autoPrint: false }
+          );
+          renderedPath = savedRes.savedPath;
+          setLiveFilmstrip((prev) =>
+            prev.map((it) =>
+              it.shotIndex === item.shotIndex
+                ? {
+                    ...it,
+                    status: "saved",
+                    savedPath: savedRes.savedPath,
+                    cleanPath: savedRes.cleanPath,
+                  }
+                : it
+            )
+          );
+        }
+
+        await chromaApi.printImage({
+          alreadyRenderedPath: renderedPath,
+          sourcePath: item.sourcePath,
+          grade: activeGradeSpec,
+          fineTune,
+          overlay: hasAnyActiveOverlay ? overlayConfig : null,
+          printJob: job,
+        });
+
+        setLiveFilmstrip((prev) =>
+          prev.map((it) =>
+            it.shotIndex === item.shotIndex ? { ...it, printed: true } : it
+          )
+        );
+        setSettings((prev) => ({
+          ...prev,
+          lastPrinterName: job.printerName,
+          lastPaperSize: job.paperSize,
+        }));
+        showToast(`Printed to ${job.printerName}`);
+      } catch (err) {
+        showToast(String(err), true);
+      } finally {
+        setBusyQuickPrinting(false);
+      }
+    },
+    [
+      liveOutputDir,
+      currentLiveDynamicSettings,
+      activeGradeSpec,
+      fineTune,
+      hasAnyActiveOverlay,
+      overlayConfig,
+      showToast,
+    ]
+  );
+
+  // One-click USB PTP Tether Live Cam print handler (prints latest captured shot or triggers shutter + prints)
+  const handleDirectPrintFromTetherLiveCam = useCallback(
+    async (
+      job: PrintJobConfig,
+      forceNewCapture: boolean,
+      fallbackEvfGetter: () => string | null
+    ) => {
+      if (!job.printerName.trim()) {
+        showToast("Select a printer in Quick Print settings first.", true);
+        return;
+      }
+      const latest = liveFilmstrip[0] ?? null;
+      if (!forceNewCapture && latest) {
+        await handleDirectPrintLiveShot(latest, job);
+        return;
+      }
+
+      pendingTetherPrintJobRef.current = job;
+      setBusyTriggeringShutter(true);
+      showToast(`Capturing & sending to ${job.printerName}...`);
+      try {
+        await chromaApi.triggerTetherShutter();
+      } catch (err) {
+        pendingTetherPrintJobRef.current = null;
+        const evfUrl = fallbackEvfGetter();
+        if (evfUrl) {
+          await handleCaptureLiveSnapshot(evfUrl, job);
+        } else {
+          showToast(String(err), true);
+        }
+      } finally {
+        setBusyTriggeringShutter(false);
+      }
+    },
+    [
+      liveFilmstrip,
+      handleDirectPrintLiveShot,
+      handleCaptureLiveSnapshot,
+      showToast,
+    ]
+  );
+
+  const handleUpdateQuickPrintJob = useCallback((next: PrintJobConfig) => {
+    setLiveAutoPrintJob(next);
+  }, []);
+
+  const handleRotateLiveStep = useCallback((deltaDeg: number) => {
+    setLiveManualRotationDeg((d) => (((d + deltaDeg) % 360) + 360) % 360);
+  }, []);
+
+  const handleResetManualRotation = useCallback(() => {
+    setLiveManualRotationDeg(0);
+  }, []);
 
   const handleSaveLivePendingShot = async (item: LiveFilmstripItem) => {
     if (!liveOutputDir.trim()) {
@@ -1127,13 +1386,6 @@ export const App: React.FC = () => {
   };
 
   // Direct Print handlers
-  const hasAnyActiveOverlay = Boolean(
-    (overlayConfig.enableFrame &&
-      (overlayConfig.landscapeFramePath || overlayConfig.portraitFramePath)) ||
-      (overlayConfig.enableLogo && overlayConfig.logoPath) ||
-      (overlayConfig.enableQr && overlayConfig.qrUrlTemplate.trim())
-  );
-
   const handleOpenToolbarPrint = () => {
     if (!loadedImage) return;
     setPrintModalTarget({
@@ -1269,6 +1521,14 @@ export const App: React.FC = () => {
             activeLiveShotIndex={activeLiveShotIndex}
             transferringFileName={detectingFileName}
             busyShutter={busyTriggeringShutter}
+            busyQuickPrinting={busyQuickPrinting}
+            quickPrintJob={liveAutoPrintJob}
+            onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            autoRotate={liveAutoRotate}
+            manualRotationDeg={liveManualRotationDeg}
+            onToggleAutoRotate={() => setLiveAutoRotate((v) => !v)}
+            onRotateStep={handleRotateLiveStep}
+            onResetManualRotation={handleResetManualRotation}
             isWideLayout={isWideLayout}
             stackedHeight={stackedPreviewHeight}
             isExpanded={isPreviewExpanded}
@@ -1276,6 +1536,7 @@ export const App: React.FC = () => {
             onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
             onDisconnect={handleDisconnectTetherCamera}
             onTriggerShutter={handleTriggerTetherShutter}
+            onDirectPrintFromLiveCam={handleDirectPrintFromTetherLiveCam}
             onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
             onSelectLiveShot={handleSelectLiveShot}
             onSaveLiveShot={handleSaveLivePendingShot}
@@ -1291,6 +1552,14 @@ export const App: React.FC = () => {
             liveFilmstrip={liveFilmstrip}
             activeLiveShotIndex={activeLiveShotIndex}
             busyCapturing={busyCapturingSnapshot}
+            busyQuickPrinting={busyQuickPrinting}
+            quickPrintJob={liveAutoPrintJob}
+            onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            autoRotate={liveAutoRotate}
+            manualRotationDeg={liveManualRotationDeg}
+            onToggleAutoRotate={() => setLiveAutoRotate((v) => !v)}
+            onRotateStep={handleRotateLiveStep}
+            onResetManualRotation={handleResetManualRotation}
             isWideLayout={isWideLayout}
             stackedHeight={stackedPreviewHeight}
             isExpanded={isPreviewExpanded}
@@ -1299,6 +1568,7 @@ export const App: React.FC = () => {
             onDisconnect={handleDisconnectCameraFeed}
             onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
             onCaptureSnapshot={handleCaptureLiveSnapshot}
+            onDirectPrintLatestShot={handleDirectPrintLiveShot}
             onSelectLiveShot={handleSelectLiveShot}
             onSaveLiveShot={handleSaveLivePendingShot}
             onQuickPrintLiveShot={handleQuickPrintLiveShot}
@@ -1321,6 +1591,18 @@ export const App: React.FC = () => {
             isWideLayout={isWideLayout}
             stackedHeight={stackedPreviewHeight}
             isExpanded={isPreviewExpanded}
+            quickPrintJob={liveAutoPrintJob}
+            busyQuickPrinting={busyQuickPrinting}
+            onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            onDirectPrintActiveLiveShot={(job) => {
+              const target =
+                selectedPendingLiveShot ?? liveFilmstrip[0] ?? null;
+              if (target) {
+                void handleDirectPrintLiveShot(target, job);
+              } else {
+                void handleExecutePrint(job, hasAnyActiveOverlay);
+              }
+            }}
             onResizeStackedHeight={setStackedPreviewHeight}
             onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
             onBrowseImage={handleOpenLocalFile}
@@ -1394,10 +1676,16 @@ export const App: React.FC = () => {
                   busyAi={busyAi}
                   hasImage={Boolean(loadedImage)}
                   hasApiKey={Boolean(settings.geminiApiKey.trim())}
-                  onSelectStyle={(style, recSkin) => {
+                  onSelectStyle={(style, recSkin, recSharpness) => {
                     setAdaptiveStyle(style);
                     if (typeof recSkin === "number") {
                       setAdaptiveSkinProt(recSkin);
+                    }
+                    if (typeof recSharpness === "number") {
+                      setFineTune((prev) => ({
+                        ...prev,
+                        sharpness: recSharpness,
+                      }));
                     }
                   }}
                   onChangeSkinProtection={setAdaptiveSkinProt}

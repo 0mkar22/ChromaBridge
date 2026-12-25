@@ -311,7 +311,7 @@ pub fn generate_reference_match_base_lut(
         let db = b_orig - t_mean_b;
         let ln = (l_out / 100.0).clamp(0.0, 1.0);
         // Roll off additive mean shift at pure black (ln=0) and pure specular white (ln=1)
-        let mean_envelope = (4.0 * ln * (1.0 - ln)).powf(0.32);
+        let mean_envelope = (4.0 * ln * (1.0 - ln)).max(0.0).powf(0.32);
 
         let a_mk = m00 * da + m01 * db + (t_mean_a + (r_mean_a - t_mean_a) * mean_envelope);
         let b_mk = m10 * da + m11 * db + (t_mean_b + (r_mean_b - t_mean_b) * mean_envelope);

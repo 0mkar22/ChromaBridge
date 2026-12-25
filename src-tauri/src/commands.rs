@@ -18,6 +18,7 @@ use crate::color_engine::raw_decoder::{extract_fast_preview_rgb8, is_raw_path};
 use crate::color_engine::reference_match::{
     compute_reference_stats, generate_reference_match_base_lut, ReferenceStats,
 };
+use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::overlay_engine::{
     composite_overlays_post_lut, delete_event_overlay_preset, encode_rgba_png_data_url,
@@ -723,12 +724,14 @@ pub async fn apply_to_photoshop(
             .unwrap_or(false)
     });
     let intensity_pct = (request.fine_tune.intensity * 100.0).clamp(0.0, 100.0);
+    let sharpness_pct = request.fine_tune.sharpness.clamp(0.0, 100.0);
 
     tauri::async_runtime::spawn_blocking(move || {
         apply_grade_to_photoshop(
             &cube_path,
             &label,
             intensity_pct,
+            sharpness_pct,
             include_native,
             &fallback_params,
         )
@@ -929,6 +932,7 @@ pub async fn export_standalone_graded_image(
         };
 
         full_lut.apply_in_place_f32(&mut img);
+        apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
         let ext = out
             .extension()
             .and_then(|e| e.to_str())
@@ -1372,6 +1376,8 @@ pub async fn print_image(
     let job_cfg = request.print_job.clone();
     let printer_label = job_cfg.printer_name.clone();
     let ov_opt = request.overlay;
+    let ft_sharpness = request.fine_tune.sharpness;
+    let ft_intensity = request.fine_tune.intensity;
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut img = if let Some(sp) = resolved_src
@@ -1386,6 +1392,7 @@ pub async fn print_image(
         };
 
         full_lut.apply_in_place_f32(&mut img);
+        apply_luminance_unsharp_mask_f32(&mut img, ft_sharpness, ft_intensity);
 
         let spool_dir = temp_print_dir()?;
         let temp_file = spool_dir.join(format!("cb_spool_{}.jpg", Uuid::new_v4()));
@@ -1422,6 +1429,25 @@ pub async fn print_image(
 // --- Direct Camera Detection & Live Feed Snapshot Pipeline ---
 
 #[tauri::command]
+pub async fn detect_frame_auto_rotation(bytes_base64: String) -> Result<Option<u16>, String> {
+    let clean_b64 = bytes_base64
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(bytes_base64.as_str())
+        .trim()
+        .to_string();
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&clean_b64)
+        .map_err(|e| format!("Invalid frame probe base64: {e}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::tether::orientation::detect_upright_frame_rotation_deg(&raw_bytes)
+    })
+    .await
+    .map_err(|e| format!("Orientation detection join error: {e}"))
+}
+
+#[tauri::command]
 pub async fn list_usb_cameras() -> Result<Vec<UsbCameraDevice>, String> {
     tauri::async_runtime::spawn_blocking(list_os_usb_cameras)
         .await
@@ -1437,6 +1463,8 @@ pub struct SnapshotCaptureRequest {
     pub auto_save: bool,
     pub shot_index: usize,
     pub settings: LiveCaptureDynamicSettings,
+    #[serde(default)]
+    pub print_override: Option<PrintJobConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1536,7 +1564,12 @@ pub async fn process_camera_snapshot(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    if !request.auto_save || out_dir_opt.is_none() {
+    let explicit_print = request
+        .print_override
+        .clone()
+        .filter(|p| !p.printer_name.trim().is_empty());
+
+    if (!request.auto_save || out_dir_opt.is_none()) && explicit_print.is_none() {
         return Ok(SnapshotCaptureResult {
             shot_index: request.shot_index,
             source_path: source_path_str,
@@ -1550,24 +1583,29 @@ pub async fn process_camera_snapshot(
         });
     }
 
-    let out_dir_path = PathBuf::from(out_dir_opt.unwrap());
-    let settings = request.settings;
+    let mut settings = request.settings;
+    // `CameraFeedView` already rotates the `<video>` frame onto the snapshot buffer before IPC; prevent double rotation
+    settings.manual_rotation_deg = 0;
     let shot_idx = request.shot_index.max(1);
+    let should_persist_output = (request.auto_save || explicit_print.is_some()) && out_dir_opt.is_some();
+    let target_dir = out_dir_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(|| spool_dir.clone());
     // Construct pseudo path with clean_label so output stem & QR `{filename}`/`{stem}` use `LiveSnap_0001.jpg`!
     let logical_src_path = spool_dir.join(&clean_label);
 
-    let (saved_path, clean_path, resolved_qr_url, printed, print_error) =
+    let (saved_path_opt, clean_path, resolved_qr_url, printed, print_error) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-            std::fs::create_dir_all(&out_dir_path).map_err(|e| {
+            std::fs::create_dir_all(&target_dir).map_err(|e| {
                 format!(
                     "Failed creating snapshot output folder '{}': {e}",
-                    out_dir_path.display()
+                    target_dir.display()
                 )
             })?;
             let cache = PreparedOverlayCache::prepare(settings.overlay.clone())?;
-            let (saved, clean, qr_url) = grade_composite_and_save_photo(
+            let (rendered_path, clean, qr_url) = grade_composite_and_save_photo(
                 &logical_src_path,
-                &out_dir_path,
+                &target_dir,
                 shot_idx,
                 &settings,
                 ref_stats.as_deref(),
@@ -1575,20 +1613,34 @@ pub async fn process_camera_snapshot(
                 Some(full_f32),
             )?;
 
+            let effective_print_cfg = explicit_print.as_ref().or_else(|| {
+                if settings.auto_print {
+                    settings.print_config.as_ref()
+                } else {
+                    None
+                }
+            });
+
             let mut did_print = false;
             let mut p_err = None;
-            if settings.auto_print {
-                if let Some(p_cfg) = settings.print_config.as_ref() {
-                    if !p_cfg.printer_name.trim().is_empty() {
-                        match print_image_file(&saved, p_cfg) {
-                            Ok(()) => did_print = true,
-                            Err(e) => p_err = Some(e),
-                        }
+            if let Some(p_cfg) = effective_print_cfg {
+                if !p_cfg.printer_name.trim().is_empty() {
+                    match print_image_file(&rendered_path, p_cfg) {
+                        Ok(()) => did_print = true,
+                        Err(e) => p_err = Some(e),
                     }
                 }
             }
 
-            Ok((saved, clean, qr_url, did_print, p_err))
+            if !should_persist_output {
+                let _ = std::fs::remove_file(&rendered_path);
+                if let Some(cp) = clean.as_ref() {
+                    let _ = std::fs::remove_file(cp);
+                }
+                return Ok((None, None, qr_url, did_print, p_err));
+            }
+
+            Ok((Some(rendered_path), clean, qr_url, did_print, p_err))
         })
         .await
         .map_err(|e| format!("Snapshot task join error: {e}"))??;
@@ -1598,7 +1650,7 @@ pub async fn process_camera_snapshot(
         source_path: source_path_str,
         thumb_data_url,
         image_payload,
-        saved_path: Some(saved_path.to_string_lossy().to_string()),
+        saved_path: saved_path_opt.map(|p| p.to_string_lossy().to_string()),
         clean_path: clean_path.map(|p| p.to_string_lossy().to_string()),
         resolved_qr_url,
         printed,

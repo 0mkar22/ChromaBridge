@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   Check,
@@ -7,13 +13,17 @@ import {
   ImagePlus,
   Maximize2,
   Minimize2,
+  Minus,
   MoveHorizontal,
+  Plus,
   Printer,
+  RotateCcw,
   Save,
   Sparkles,
   Video,
 } from "lucide-react";
 import { WebGlLutRenderer } from "../lib/webglLutRenderer";
+import { LivePrintCluster } from "./LivePrintCluster";
 import type {
   Anchor9,
   FineTuneParams,
@@ -22,6 +32,7 @@ import type {
   OverlayConfig,
   OverlayVisualAssets,
   PreviewLutPayload,
+  PrintJobConfig,
 } from "../types/chroma";
 
 interface LutPreviewCanvasProps {
@@ -37,6 +48,10 @@ interface LutPreviewCanvasProps {
   isWideLayout: boolean;
   stackedHeight: number;
   isExpanded: boolean;
+  quickPrintJob?: PrintJobConfig;
+  busyQuickPrinting?: boolean;
+  onChangeQuickPrintJob?: (next: PrintJobConfig) => void;
+  onDirectPrintActiveLiveShot?: (job: PrintJobConfig) => void;
   onResizeStackedHeight: (nextHeight: number) => void;
   onToggleExpand: () => void;
   onBrowseImage: () => void;
@@ -112,6 +127,10 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   isWideLayout,
   stackedHeight,
   isExpanded,
+  quickPrintJob,
+  busyQuickPrinting = false,
+  onChangeQuickPrintJob,
+  onDirectPrintActiveLiveShot,
   onResizeStackedHeight,
   onToggleExpand,
   onBrowseImage,
@@ -131,25 +150,151 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   const [holdBefore, setHoldBefore] = useState<boolean>(false);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [imageReadySeq, setImageReadySeq] = useState<number>(0);
-  const [canvasBounds, setCanvasBounds] = useState<{
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  } | null>(null);
   const [fittedSize, setFittedSize] = useState<{
     width: number;
     height: number;
   } | null>(null);
+  const [stageDims, setStageDims] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 600, height: 400 });
+
+  // Main Frame Zoom & Pan state (`zoom === 1.0` => Fit)
+  const [zoom, setZoom] = useState<number>(1.0);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [spacePressed, setSpacePressed] = useState<boolean>(false);
+
+  const zoomRef = useRef<number>(zoom);
+  const panRef = useRef<{ x: number; y: number }>(pan);
+  zoomRef.current = zoom;
+  panRef.current = pan;
+
+  const panStartRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  // Ratio mapping `Fit` (`zoom = 1.0`) to `100%` (1:1 native proxy texel inspection) and up to `400%`
+  const zoom100Ratio = useMemo(() => {
+    if (!loadedImage || !fittedSize || fittedSize.width <= 0) return 2.0;
+    const rawRatio = loadedImage.proxyWidth / fittedSize.width;
+    return rawRatio > 1.08 ? rawRatio : 1.0;
+  }, [loadedImage, fittedSize]);
+
+  const maxZoom = useMemo(() => Math.max(4.0, zoom100Ratio * 4.0), [zoom100Ratio]);
+
+  const clampPan = useCallback(
+    (
+      rawX: number,
+      rawY: number,
+      targetZoom: number,
+      fitOverride?: { width: number; height: number } | null,
+      stageOverride?: { width: number; height: number }
+    ): { x: number; y: number } => {
+      if (targetZoom <= 1.005) {
+        return { x: 0, y: 0 };
+      }
+      const fit = fitOverride ?? fittedSize;
+      const stg = stageOverride ?? stageDims;
+      if (!fit) return { x: 0, y: 0 };
+
+      const availW = Math.max(40, stg.width - 16);
+      const availH = Math.max(40, stg.height - 16);
+      const maxX = Math.max(0, (fit.width * targetZoom - availW) * 0.5 + 20);
+      const maxY = Math.max(0, (fit.height * targetZoom - availH) * 0.5 + 20);
+
+      return {
+        x: Math.min(maxX, Math.max(-maxX, rawX)),
+        y: Math.min(maxY, Math.max(-maxY, rawY)),
+      };
+    },
+    [fittedSize, stageDims]
+  );
+
+  const resetZoomToFit = useCallback(() => {
+    setZoom(1.0);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const applyZoomAnchoredAt = useCallback(
+    (nextZoomRaw: number, anchorOffsetX = 0, anchorOffsetY = 0) => {
+      const clampedZoom =
+        nextZoomRaw < 1.02
+          ? 1.0
+          : Math.min(maxZoom, Math.max(1.0, nextZoomRaw));
+      const prevZoom = zoomRef.current;
+      const prevPan = panRef.current;
+
+      if (clampedZoom <= 1.005) {
+        setZoom(1.0);
+        setPan({ x: 0, y: 0 });
+        return;
+      }
+
+      const ratio = clampedZoom / Math.max(0.01, prevZoom);
+      const rawX = anchorOffsetX - (anchorOffsetX - prevPan.x) * ratio;
+      const rawY = anchorOffsetY - (anchorOffsetY - prevPan.y) * ratio;
+      setZoom(clampedZoom);
+      setPan(clampPan(rawX, rawY, clampedZoom));
+    },
+    [maxZoom, clampPan]
+  );
+
+  // Reset zoom to Fit automatically whenever a new photo is loaded
+  const photoIdentityKey = loadedImage
+    ? `${loadedImage.sourcePath ?? ""}::${loadedImage.sourceLabel}::${loadedImage.origWidth}x${loadedImage.origHeight}`
+    : "";
+  useEffect(() => {
+    resetZoomToFit();
+  }, [photoIdentityKey, resetZoomToFit]);
+
+  // Spacebar-hold pan modifier (ignored while typing inside form inputs)
+  useEffect(() => {
+    const isEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !isEditable(e.target)) {
+        e.preventDefault();
+        setSpacePressed(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setSpacePressed(false);
+      }
+    };
+    const onBlur = () => setSpacePressed(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
 
   const syncCanvasOverlayBounds = useCallback(() => {
     const stage = stageRef.current;
     if (!stage || !loadedImage) {
-      setCanvasBounds(null);
       setFittedSize(null);
       return;
     }
     const sRect = stage.getBoundingClientRect();
+    const stg = { width: sRect.width, height: sRect.height };
+    setStageDims(stg);
+
     const availW = Math.max(40, sRect.width - 16);
     const availH = Math.max(40, sRect.height - 16);
     const imgAspect =
@@ -164,14 +309,10 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     drawW = Math.round(drawW);
     drawH = Math.round(drawH);
 
-    setFittedSize({ width: drawW, height: drawH });
-    setCanvasBounds({
-      left: Math.round((sRect.width - drawW) * 0.5),
-      top: Math.round((sRect.height - drawH) * 0.5),
-      width: drawW,
-      height: drawH,
-    });
-  }, [loadedImage]);
+    const nextFit = { width: drawW, height: drawH };
+    setFittedSize(nextFit);
+    setPan((prev) => clampPan(prev.x, prev.y, zoomRef.current, nextFit, stg));
+  }, [loadedImage, clampPan]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -196,6 +337,25 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     ro.observe(stage);
     return () => ro.disconnect();
   }, [syncCanvasOverlayBounds]);
+
+  // Cursor-centered mouse wheel & trackpad pinch zoom
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !loadedImage) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width * 0.5);
+      const cy = e.clientY - (rect.top + rect.height * 0.5);
+      const sensitivity = e.ctrlKey ? 0.0075 : 0.0018;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      applyZoomAnchoredAt(zoomRef.current * factor, cx, cy);
+    };
+
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, [loadedImage, applyZoomAnchoredAt]);
 
   useEffect(() => {
     if (!loadedImage || !rendererRef.current || !canvasRef.current) return;
@@ -230,14 +390,15 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     rendererRef.current.render(splitPos, holdBefore, fineTune);
   }, [splitPos, holdBefore, fineTune, loadedImage, imageReadySeq]);
 
-  const updateSplitFromClientX = (clientX: number) => {
+  // `getBoundingClientRect()` on the transformed canvas maps screen X accurately even when zoomed & panned!
+  const updateSplitFromClientX = useCallback((clientX: number) => {
     const el = canvasRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
     const norm = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     setSplitPos(norm);
-  };
+  }, []);
 
   useEffect(() => {
     if (!isDraggingSplit) return;
@@ -249,7 +410,29 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [isDraggingSplit]);
+  }, [isDraggingSplit, updateSplitFromClientX]);
+
+  // Clamped drag-to-pan when zoomed in (or Space + drag)
+  useEffect(() => {
+    if (!isPanning) return;
+    const onMove = (e: PointerEvent) => {
+      const st = panStartRef.current;
+      if (!st) return;
+      const dx = e.clientX - st.startX;
+      const dy = e.clientY - st.startY;
+      setPan(clampPan(st.origX + dx, st.origY + dy, zoomRef.current));
+    };
+    const onUp = () => {
+      setIsPanning(false);
+      panStartRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [isPanning, clampPan]);
 
   useEffect(() => {
     if (!isResizingStage) return;
@@ -270,11 +453,31 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     };
   }, [isResizingStage, onResizeStackedHeight]);
 
-  // Compute exact pixel-identical Frame, Logo, and QR geometry matching `overlay_engine.rs`
+  const handleDoubleClickImage = (e: React.MouseEvent) => {
+    if (!loadedImage || !stageRef.current) return;
+    if (zoom > 1.01) {
+      resetZoomToFit();
+      return;
+    }
+    const rect = stageRef.current.getBoundingClientRect();
+    const cx = e.clientX - (rect.left + rect.width * 0.5);
+    const cy = e.clientY - (rect.top + rect.height * 0.5);
+    // Toggle to 100% (1:1 native pixel inspection; fallback 2.0x if image is smaller than viewport)
+    const target1to1 = zoom100Ratio > 1.08 ? zoom100Ratio : 2.0;
+    applyZoomAnchoredAt(target1to1, cx, cy);
+  };
+
+  const zoomDisplayLabel = useMemo(() => {
+    if (zoom <= 1.005) return "Fit";
+    const pct = Math.round((zoom / zoom100Ratio) * 100);
+    return `${pct}%`;
+  }, [zoom, zoom100Ratio]);
+
+  // Compute exact pixel-identical Frame, Logo, and QR geometry inside local `fittedSize` space
   const overlayGeometry = useMemo(() => {
-    if (!loadedImage || !canvasBounds) return null;
-    const cw = canvasBounds.width;
-    const ch = canvasBounds.height;
+    if (!loadedImage || !fittedSize) return null;
+    const cw = fittedSize.width;
+    const ch = fittedSize.height;
     const shorter = Math.min(cw, ch);
     const isLandscape = loadedImage.origWidth >= loadedImage.origHeight;
 
@@ -359,10 +562,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
 
     if (!framePreview && !logoBox && !qrBox) return null;
     return { framePreview, logoBox, qrBox };
-  }, [loadedImage, canvasBounds, overlayConfig, overlayAssets]);
+  }, [loadedImage, fittedSize, overlayConfig, overlayAssets]);
 
   const fillAvailableSpace = isWideLayout || isExpanded;
   const showLiveStrip = liveActive || liveFilmstrip.length > 0;
+  const isZoomedOrPanMode = zoom > 1.005 || spacePressed;
 
   return (
     <section
@@ -385,95 +589,129 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
             : ""
         }`}
       >
-        <canvas
-          ref={canvasRef}
+        {/* Unified Zoom & Pan Stage Wrapper: keeps WebGL2 Canvas, Post-LUT Frame/Logo/QR, and Split Handle 100% pixel-locked */}
+        <div
           style={
             fittedSize
               ? {
                   width: `${fittedSize.width}px`,
                   height: `${fittedSize.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transformOrigin: "center center",
                 }
               : undefined
           }
-          onPointerDown={(e) => {
-            if (!loadedImage) return;
-            setIsDraggingSplit(true);
-            updateSplitFromClientX(e.clientX);
-          }}
-          className={`cursor-ew-resize shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
+          onDoubleClick={handleDoubleClickImage}
+          className={`relative shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
             loadedImage ? "block" : "hidden"
+          } ${
+            isPanning
+              ? "cursor-grabbing"
+              : isZoomedOrPanMode
+              ? "cursor-grab"
+              : "cursor-ew-resize"
           }`}
-        />
-
-        {/* Post-LUT Live Preview Overlay Layer (Frame -> Logo -> Crisp QR), clipped to 'After' side */}
-        {loadedImage && canvasBounds && overlayGeometry && (
-          <div
-            style={{
-              left: `${canvasBounds.left}px`,
-              top: `${canvasBounds.top}px`,
-              width: `${canvasBounds.width}px`,
-              height: `${canvasBounds.height}px`,
-              clipPath: holdBefore
-                ? "inset(0 100% 0 0)"
-                : `inset(0 0 0 ${(splitPos * 100).toFixed(2)}%)`,
+        >
+          <canvas
+            ref={canvasRef}
+            onPointerDown={(e) => {
+              if (!loadedImage) return;
+              if (isZoomedOrPanMode) {
+                e.preventDefault();
+                panStartRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: panRef.current.x,
+                  origY: panRef.current.y,
+                };
+                setIsPanning(true);
+              } else {
+                setIsDraggingSplit(true);
+                updateSplitFromClientX(e.clientX);
+              }
             }}
-            className="absolute pointer-events-none overflow-hidden"
-          >
-            {overlayGeometry.framePreview && (
-              <img
-                src={overlayGeometry.framePreview.dataUrl}
-                alt="Frame Overlay"
-                className="absolute inset-0 w-full h-full object-fill"
-              />
-            )}
+            className="block w-full h-full"
+          />
 
-            {overlayGeometry.logoBox && (
-              <img
-                src={overlayGeometry.logoBox.dataUrl}
-                alt="Logo Overlay"
-                style={{
-                  left: `${overlayGeometry.logoBox.x}px`,
-                  top: `${overlayGeometry.logoBox.y}px`,
-                  width: `${overlayGeometry.logoBox.w}px`,
-                  height: `${overlayGeometry.logoBox.h}px`,
-                  opacity: overlayGeometry.logoBox.opacity,
-                }}
-                className="absolute object-contain"
-              />
-            )}
+          {/* Post-LUT Live Preview Overlay Layer (Frame -> Logo -> Crisp QR), clipped to 'After' side */}
+          {loadedImage && fittedSize && overlayGeometry && (
+            <div
+              style={{
+                clipPath: holdBefore
+                  ? "inset(0 100% 0 0)"
+                  : `inset(0 0 0 ${(splitPos * 100).toFixed(3)}%)`,
+              }}
+              className="absolute inset-0 pointer-events-none overflow-hidden"
+            >
+              {overlayGeometry.framePreview && (
+                <img
+                  src={overlayGeometry.framePreview.dataUrl}
+                  alt="Frame Overlay"
+                  className="absolute inset-0 w-full h-full object-fill"
+                />
+              )}
 
-            {overlayGeometry.qrBox && (
-              <img
-                src={overlayGeometry.qrBox.dataUrl}
-                alt="QR Stamp Overlay"
-                style={{
-                  left: `${overlayGeometry.qrBox.x}px`,
-                  top: `${overlayGeometry.qrBox.y}px`,
-                  width: `${overlayGeometry.qrBox.size}px`,
-                  height: `${overlayGeometry.qrBox.size}px`,
-                  imageRendering: "pixelated",
-                }}
-                className="absolute block"
-              />
-            )}
-          </div>
-        )}
+              {overlayGeometry.logoBox && (
+                <img
+                  src={overlayGeometry.logoBox.dataUrl}
+                  alt="Logo Overlay"
+                  style={{
+                    left: `${overlayGeometry.logoBox.x}px`,
+                    top: `${overlayGeometry.logoBox.y}px`,
+                    width: `${overlayGeometry.logoBox.w}px`,
+                    height: `${overlayGeometry.logoBox.h}px`,
+                    opacity: overlayGeometry.logoBox.opacity,
+                  }}
+                  className="absolute object-contain"
+                />
+              )}
 
-        {/* Visible vertical Before/After split line & grab pill aligned to the actual image bounds */}
-        {loadedImage && canvasBounds && !holdBefore && (
-          <div
-            style={{
-              left: `${canvasBounds.left + canvasBounds.width * splitPos}px`,
-              top: `${canvasBounds.top}px`,
-              height: `${canvasBounds.height}px`,
-            }}
-            className="absolute w-px bg-white/75 pointer-events-none shadow-[0_0_4px_rgba(0,0,0,0.85)]"
-          >
-            <div className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#181818]/90 border border-white/80 flex items-center justify-center text-white shadow-md">
-              <MoveHorizontal className="w-3 h-3" />
+              {overlayGeometry.qrBox && (
+                <img
+                  src={overlayGeometry.qrBox.dataUrl}
+                  alt="QR Stamp Overlay"
+                  style={{
+                    left: `${overlayGeometry.qrBox.x}px`,
+                    top: `${overlayGeometry.qrBox.y}px`,
+                    width: `${overlayGeometry.qrBox.size}px`,
+                    height: `${overlayGeometry.qrBox.size}px`,
+                    imageRendering: "pixelated",
+                  }}
+                  className="absolute block"
+                />
+              )}
             </div>
-          </div>
-        )}
+          )}
+
+          {/* Dedicated Before/After Split Handle (stops propagation so dragging handle never triggers canvas pan!) */}
+          {loadedImage && fittedSize && !holdBefore && (
+            <div
+              style={{
+                left: `${(splitPos * 100).toFixed(3)}%`,
+                transform: `translateX(-50%) scaleX(${1 / zoom})`,
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                setIsDraggingSplit(true);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setSplitPos(0.5);
+              }}
+              title="Drag Before/After split line (double-click handle for 50%)"
+              className="absolute inset-y-0 w-5 flex items-center justify-center cursor-ew-resize z-10"
+            >
+              <div className="h-full w-px bg-white/80 shadow-[0_0_4px_rgba(0,0,0,0.9)] pointer-events-none" />
+              <div
+                style={{ transform: `scaleY(${1 / zoom})` }}
+                className="absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#181818]/92 border border-white/85 flex items-center justify-center text-white shadow-md pointer-events-none"
+              >
+                <MoveHorizontal className="w-3 h-3" />
+              </div>
+            </div>
+          )}
+        </div>
 
         {!loadedImage && (
           <div className="flex flex-col items-center justify-center text-center px-5 py-4 gap-2.5">
@@ -485,7 +723,8 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 Grab Photoshop Canvas or Drop Photo / RAW
               </p>
               <p className="text-[11px] text-[#9e9e9e]">
-                Supports PSD sync, Live Camera Tether, CR2/CR3/NEF/ARW/DNG, or Ctrl+V
+                Supports PSD sync, Live Camera Tether, CR2/CR3/NEF/ARW/DNG, or
+                Ctrl+V
               </p>
             </div>
             <div className="flex items-center gap-2 mt-1">
@@ -517,7 +756,7 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
         {loadedImage && (
           <>
             {/* Top-left metadata pill */}
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/88 border border-[#363636] text-[10.5px] text-[#d6d6d6] pointer-events-none max-w-[65%]">
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/90 border border-[#363636] text-[10.5px] text-[#d6d6d6] pointer-events-none max-w-[58%] z-20">
               {loadedImage.sourceIsRaw && (
                 <span className="px-1 rounded-xs bg-[#e68619] text-[#141414] font-bold tracking-tight">
                   RAW
@@ -531,13 +770,13 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
               <span className="truncate font-medium">
                 {loadedImage.sourceLabel}
               </span>
-              <span className="text-[#949494] tabular-nums shrink-0">
+              <span className="text-[#9e9e9e] tabular-nums shrink-0">
                 {loadedImage.origWidth}×{loadedImage.origHeight}
               </span>
             </div>
 
             {/* Top-right Compare, Back to Live View & Expand buttons */}
-            <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
+            <div className="absolute top-2.5 right-2.5 flex items-center gap-1 z-20">
               {onReturnToLiveView && (
                 <button
                   type="button"
@@ -557,11 +796,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 }}
                 onPointerUp={() => setHoldBefore(false)}
                 onPointerLeave={() => setHoldBefore(false)}
-                title="Hold to view full ungraded original (hides LUT & overlays)"
+                title="Hold to view full ungraded original (hides LUT, sharpening & overlays)"
                 className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
                   holdBefore
                     ? "bg-[#2680eb] border-[#3892ff] text-white"
-                    : "bg-[#141414]/88 border-[#3a3a3a] text-[#d2d2d2] hover:border-[#5a5a5a]"
+                    : "bg-[#141414]/90 border-[#3a3a3a] text-[#d2d2d2] hover:border-[#5a5a5a]"
                 }`}
               >
                 <Eye className="w-3 h-3" />
@@ -577,7 +816,7 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                       ? "Restore grading controls below preview"
                       : "Expand preview image to full window height"
                   }
-                  className="p-1 rounded bg-[#141414]/88 border border-[#3a3a3a] hover:border-[#5a5a5a] text-[#d2d2d2] cursor-pointer"
+                  className="p-1 rounded bg-[#141414]/90 border border-[#3a3a3a] hover:border-[#5a5a5a] text-[#d2d2d2] cursor-pointer"
                 >
                   {isExpanded ? (
                     <Minimize2 className="w-3.5 h-3.5" />
@@ -588,17 +827,94 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
               )}
             </div>
 
-            {/* Bottom Before / Split % / After indicator */}
-            <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between pointer-events-none text-[10.5px]">
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[#b4b4b4] border border-[#2f2f2f]">
-                Before
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[#c8c8c8] tabular-nums border border-[#2f2f2f]">
-                Split {Math.round(splitPos * 100)}%
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[#75b8ff] border border-[#2f2f2f] font-medium">
-                {previewLut?.gradeTitle ?? "After"}
-              </span>
+            {/* Bottom HUD: Before/Split% | Optional Live Cam Direct Print | Floating Zoom HUD + Active Grade */}
+            <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none text-[10.5px] z-20">
+              <div className="flex items-center gap-1">
+                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#c0c0c0] border border-[#2f2f2f]">
+                  Before
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#cfcfcf] tabular-nums border border-[#2f2f2f] hidden sm:inline-block">
+                  Split {Math.round(splitPos * 100)}%
+                </span>
+              </div>
+
+              {onReturnToLiveView &&
+                quickPrintJob &&
+                onChangeQuickPrintJob &&
+                onDirectPrintActiveLiveShot && (
+                  <div className="pointer-events-auto">
+                    <LivePrintCluster
+                      printJob={quickPrintJob}
+                      onChangePrintJob={onChangeQuickPrintJob}
+                      busyPrinting={busyQuickPrinting}
+                      buttonLabel={
+                        activeLiveShotIndex
+                          ? `Print #${String(activeLiveShotIndex).padStart(
+                              3,
+                              "0"
+                            )}`
+                          : "Print Shot"
+                      }
+                      buttonTitle="Immediately print this captured Live Cam photo with active grade, sharpness & overlays"
+                      onPrint={onDirectPrintActiveLiveShot}
+                    />
+                  </div>
+                )}
+
+              <div className="flex items-center gap-1.5 pointer-events-auto">
+                {/* Compact Floating Zoom HUD: - | Fit / 100% / 200% | + | Reset */}
+                <div className="flex items-center rounded bg-[#141414]/92 border border-[#383838] shadow-[0_4px_14px_rgba(0,0,0,0.5)] overflow-hidden">
+                  <button
+                    type="button"
+                    disabled={zoom <= 1.005}
+                    onClick={() => applyZoomAnchoredAt(zoom / 1.35)}
+                    title="Zoom out (wheel down)"
+                    className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (zoom > 1.01) {
+                        resetZoomToFit();
+                      } else {
+                        const target1to1 =
+                          zoom100Ratio > 1.08 ? zoom100Ratio : 2.0;
+                        applyZoomAnchoredAt(target1to1);
+                      }
+                    }}
+                    title="Click or double-click image to toggle Fit ↔ 100% (1:1 pixel sharpness check)"
+                    className="px-1.5 py-0.5 min-w-[40px] text-center font-medium text-[#ebebeb] hover:bg-[#272727] tabular-nums cursor-pointer"
+                  >
+                    {zoomDisplayLabel}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={zoom >= maxZoom - 0.01}
+                    onClick={() => applyZoomAnchoredAt(zoom * 1.35)}
+                    title="Zoom in up to 400% (wheel up)"
+                    className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  {zoom > 1.005 && (
+                    <button
+                      type="button"
+                      onClick={resetZoomToFit}
+                      title="Reset zoom & pan to Fit"
+                      className="flex items-center gap-0.5 px-1.5 py-0.5 border-l border-[#333333] text-[10px] text-[#9ecbff] hover:bg-[#272727] cursor-pointer"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
+
+                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#75b8ff] border border-[#2f2f2f] font-medium pointer-events-none hidden sm:inline-block">
+                  {previewLut?.gradeTitle ?? "After"}
+                </span>
+              </div>
             </div>
           </>
         )}

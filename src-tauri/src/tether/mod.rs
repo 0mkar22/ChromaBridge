@@ -1,4 +1,5 @@
 pub mod gphoto2_bridge;
+pub mod orientation;
 pub mod types;
 pub mod vendor_canon;
 pub mod vendor_generic;
@@ -28,6 +29,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager};
+use orientation::{
+    file_has_non_zero_exif_orientation, pack_live_view_frame_envelope,
+    parse_jpeg_exif_orientation_deg, PtpOrientationTracker,
+};
 use types::{
     DownloadedPhoto, PtpTransport, TetherCameraInfo, TetherTransportKind, TetherVendor,
     VendorTetherDriver,
@@ -242,9 +247,10 @@ fn spawn_intake_grade_processor(
                 let path = job.intake_path;
                 let file_name = job.file_name;
                 let shot_idx = job.shot_index;
-                let dyn_cfg = job.settings;
+                let mut dyn_cfg = job.settings;
 
-                let full_f32 = match decode_any_image_f32(&path) {
+                let has_exif_rot = file_has_non_zero_exif_orientation(&path);
+                let mut full_f32 = match decode_any_image_f32(&path) {
                     Ok(img) => img,
                     Err(e) => {
                         let _ = app.emit(
@@ -254,6 +260,11 @@ fn spawn_intake_grade_processor(
                         continue;
                     }
                 };
+                if !has_exif_rot && dyn_cfg.manual_rotation_deg % 360 != 0 {
+                    full_f32 = full_f32.rotate_cw(dyn_cfg.manual_rotation_deg);
+                }
+                // Clear manual rotation before passing pre-rotated `Some(full_f32)` to `grade_composite_and_save_photo`
+                dyn_cfg.manual_rotation_deg = 0;
 
                 let is_raw = is_raw_path(&path);
                 let orig_w = full_f32.width;
@@ -624,6 +635,7 @@ fn run_windows_wpd_worker(
     let mut last_photo_poll = Instant::now();
     let mut rapid_poll_until: Option<Instant> = None;
     let mut consecutive_errors = 0usize;
+    let mut orientation_tracker = PtpOrientationTracker::new(vendor);
 
     while !stop_flag.load(Ordering::Relaxed) {
         // 1. Drain control commands without blocking when Live View is active
@@ -698,6 +710,14 @@ fn run_windows_wpd_worker(
                     consecutive_errors = 0;
                     if !photos.is_empty() {
                         rapid_poll_until = None;
+                        for p in &photos {
+                            if let Some(deg) = orientation_tracker.observe_captured_photo(&p.bytes) {
+                                let _ = app.emit(
+                                    "tether-orientation-changed",
+                                    serde_json::json!({ "rotationDeg": deg }),
+                                );
+                            }
+                        }
                         dispatch_downloaded_photos(
                             photos,
                             output_dir,
@@ -733,7 +753,10 @@ fn run_windows_wpd_worker(
             match driver.fetch_live_view_jpeg(&mut transport) {
                 Ok(Some(jpeg_bytes)) => {
                     consecutive_errors = 0;
-                    if chan.send(InvokeResponseBody::Raw(jpeg_bytes)).is_err() {
+                    let rot_deg =
+                        orientation_tracker.detect_for_frame(&jpeg_bytes, Some(&mut transport));
+                    let packet = pack_live_view_frame_envelope(&jpeg_bytes, rot_deg);
+                    if chan.send(InvokeResponseBody::Raw(packet)).is_err() {
                         live_channel = None;
                         live_view_flag.store(false, Ordering::Relaxed);
                         let _ = driver.set_live_view(&mut transport, false);
@@ -831,6 +854,7 @@ fn run_gphoto2_worker(
 
     let mut live_channel: Option<Channel<InvokeResponseBody>> = None;
     let mut last_event_poll = Instant::now();
+    let mut gphoto_orientation_deg = 0u16;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let wait_budget = if live_channel.is_some() {
@@ -852,6 +876,17 @@ fn run_gphoto2_worker(
                 match gphoto2_bridge::gphoto2_trigger_and_download(&port, &staging_dir) {
                     Ok(photos) => {
                         let _ = reply_tx.send(Ok(()));
+                        for p in &photos {
+                            if let Some(deg) =
+                                orientation::parse_any_image_bytes_orientation_deg(&p.bytes)
+                            {
+                                gphoto_orientation_deg = deg;
+                                let _ = app.emit(
+                                    "tether-orientation-changed",
+                                    serde_json::json!({ "rotationDeg": deg }),
+                                );
+                            }
+                        }
                         dispatch_downloaded_photos(
                             photos,
                             output_dir,
@@ -882,6 +917,17 @@ fn run_gphoto2_worker(
             last_event_poll = Instant::now();
             if let Ok(photos) = gphoto2_bridge::gphoto2_poll_camera_events(&port, &staging_dir) {
                 if !photos.is_empty() {
+                    for p in &photos {
+                        if let Some(deg) =
+                            orientation::parse_any_image_bytes_orientation_deg(&p.bytes)
+                        {
+                            gphoto_orientation_deg = deg;
+                            let _ = app.emit(
+                                "tether-orientation-changed",
+                                serde_json::json!({ "rotationDeg": deg }),
+                            );
+                        }
+                    }
                     dispatch_downloaded_photos(
                         photos,
                         output_dir,
@@ -896,7 +942,11 @@ fn run_gphoto2_worker(
 
         if let Some(chan) = live_channel.as_ref() {
             if let Ok(Some(jpeg)) = gphoto2_bridge::gphoto2_capture_preview_jpeg(&port) {
-                if chan.send(InvokeResponseBody::Raw(jpeg)).is_err() {
+                if let Some(deg) = parse_jpeg_exif_orientation_deg(&jpeg) {
+                    gphoto_orientation_deg = deg;
+                }
+                let packet = pack_live_view_frame_envelope(&jpeg, gphoto_orientation_deg);
+                if chan.send(InvokeResponseBody::Raw(packet)).is_err() {
                     live_channel = None;
                     live_view_flag.store(false, Ordering::Relaxed);
                 }

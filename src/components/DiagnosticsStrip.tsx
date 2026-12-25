@@ -89,17 +89,46 @@ export const DiagnosticsStrip: React.FC<DiagnosticsStripProps> = ({
 
           {/* Readouts + K-Means 5-Swatch Dominant Palette */}
           <div className="flex flex-col gap-1.5 min-w-0">
-            <div className="grid grid-cols-3 gap-1 text-[10px] text-[#b0b0b0] tabular-nums">
-              <div className="bg-[#181818] px-1.5 py-0.5 rounded border border-[#2c2c2c]">
-                <span className="text-[#888888]">Shd </span>
+            <div className="grid grid-cols-5 gap-1 text-[10px] text-[#c6c6c6] tabular-nums">
+              <div
+                title="Mean perceptual luminance L* (0–100)"
+                className="bg-[#181818] px-1 py-0.5 rounded border border-[#2c2c2c] truncate"
+              >
+                <span className="text-[#969696]">Bri </span>
+                <span>
+                  {Math.round(
+                    diagnostics.brightnessScore ?? diagnostics.meanLuma
+                  )}
+                </span>
+              </div>
+              <div
+                title={`Edge acutance score (Noise est: ${Math.round(
+                  diagnostics.noiseEstimate ?? 0
+                )})`}
+                className="bg-[#181818] px-1 py-0.5 rounded border border-[#2c2c2c] truncate"
+              >
+                <span className="text-[#969696]">Shp </span>
+                <span>{Math.round(diagnostics.sharpnessScore ?? 50)}</span>
+              </div>
+              <div
+                title="Shadow clipping percentage"
+                className="bg-[#181818] px-1 py-0.5 rounded border border-[#2c2c2c] truncate"
+              >
+                <span className="text-[#969696]">Shd </span>
                 <span>{diagnostics.shadowClipPct.toFixed(1)}%</span>
               </div>
-              <div className="bg-[#181818] px-1.5 py-0.5 rounded border border-[#2c2c2c]">
-                <span className="text-[#888888]">Hi </span>
+              <div
+                title="Highlight clipping percentage"
+                className="bg-[#181818] px-1 py-0.5 rounded border border-[#2c2c2c] truncate"
+              >
+                <span className="text-[#969696]">Hi </span>
                 <span>{diagnostics.highlightClipPct.toFixed(1)}%</span>
               </div>
-              <div className="bg-[#181818] px-1.5 py-0.5 rounded border border-[#2c2c2c]">
-                <span className="text-[#888888]">Skin </span>
+              <div
+                title="Detected skin-tone area"
+                className="bg-[#181818] px-1 py-0.5 rounded border border-[#2c2c2c] truncate"
+              >
+                <span className="text-[#969696]">Skin </span>
                 <span>{diagnostics.skinPixelPct.toFixed(0)}%</span>
               </div>
             </div>

@@ -274,6 +274,9 @@ export const chromaApi = {
 
   listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
 
+  detectFrameAutoRotation: (bytesBase64: string) =>
+    invoke<number | null>("detect_frame_auto_rotation", { bytesBase64 }),
+
   listUsbCameras: () => invoke<UsbCameraDevice[]>("list_usb_cameras"),
 
   // --- Feature 4: Direct USB PTP Camera Tethering (Sony / Canon / Nikon / PTP) ---
@@ -308,6 +311,13 @@ export const chromaApi = {
       handler(e.payload)
     ),
 
+  onTetherOrientationChanged: (
+    handler: (rotationDeg: number) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ rotationDeg: number }>("tether-orientation-changed", (e) =>
+      handler(e.payload.rotationDeg)
+    ),
+
   processCameraSnapshot: (params: {
     bytesBase64: string;
     fileName: string;
@@ -315,9 +325,13 @@ export const chromaApi = {
     autoSave: boolean;
     shotIndex: number;
     settings: LiveCaptureDynamicSettings;
+    printOverride?: PrintJobConfig | null;
   }) =>
     invoke<SnapshotCaptureResult>("process_camera_snapshot", {
-      request: params,
+      request: {
+        ...params,
+        printOverride: params.printOverride ?? null,
+      },
     }),
 
   printImage: (params: {

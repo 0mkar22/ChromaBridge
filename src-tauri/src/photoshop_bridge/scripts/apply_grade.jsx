@@ -6,6 +6,7 @@
 //   __RESULT_PATH__
 //   __GRADE_NAME__
 //   __INTENSITY_PCT__
+//   __SHARPNESS_PCT__
 //   __INCLUDE_NATIVE__
 //   __FALLBACK_SHADOW_R__, __FALLBACK_SHADOW_G__, __FALLBACK_SHADOW_B__
 //   __FALLBACK_MID_R__, __FALLBACK_MID_G__, __FALLBACK_MID_B__
@@ -236,7 +237,59 @@
         } catch (eVib) {}
     }
 
+    function createHighPassSharpenLayer(targetGroup, sharpnessVal) {
+        if (sharpnessVal <= 0) return null;
+        try {
+            var stampLayer = null;
+            // Attempt stamp-visible onto a new pixel layer before adjustment layers exist
+            try {
+                stampLayer = doc.artLayers.add();
+                stampLayer.name = "CB Sharpness (High Pass)";
+                doc.activeLayer = stampLayer;
+                var descMerge = new ActionDescriptor();
+                descMerge.putBoolean(c2t("Dplc"), true);
+                executeAction(c2t("MrgV"), descMerge, DialogModes.NO);
+            } catch (eMerge) {
+                // Single-layer JPEG/Background fallback where MergeVisible is disabled
+                if (stampLayer) {
+                    try { stampLayer.remove(); } catch (eClean) {}
+                    stampLayer = null;
+                }
+                for (var li = 0; li < doc.artLayers.length; li++) {
+                    if (doc.artLayers[li].visible) {
+                        stampLayer = doc.artLayers[li].duplicate();
+                        stampLayer.name = "CB Sharpness (High Pass)";
+                        break;
+                    }
+                }
+            }
+
+            if (!stampLayer) return null;
+            doc.activeLayer = stampLayer;
+            if (stampLayer.isBackgroundLayer) {
+                stampLayer.isBackgroundLayer = false;
+            }
+
+            // Desaturate first so High Pass sharpens luminance edges only (zero chroma fringes)
+            try {
+                stampLayer.desaturate();
+            } catch (eDesat) {}
+
+            var maxDim = Math.max(Number(doc.width.as("px")), Number(doc.height.as("px")));
+            var radius = Math.max(1.2, Math.min(3.2, Math.round((maxDim / 1400.0) * 1.45 * 10) / 10));
+            stampLayer.applyHighPass(radius);
+            stampLayer.blendMode = BlendMode.OVERLAY;
+            stampLayer.opacity = Math.max(6, Math.min(100, Math.round(sharpnessVal * 0.85)));
+            stampLayer.move(targetGroup, ElementPlacement.INSIDE);
+            return stampLayer;
+        } catch (eSharp) {
+            state.warnings.push("Skipped non-destructive High Pass sharpening (" + eSharp.message + ").");
+            return null;
+        }
+    }
+
     function applyInsideHistory() {
+        var sharpnessPct = Math.max(0, Math.min(100, Math.round(Number(__SHARPNESS_PCT__))));
         var group = doc.layerSets.add();
         group.name = state.groupName;
         if (doc.layers.length > 1) {
@@ -244,6 +297,9 @@
                 group.move(doc.layers[0], ElementPlacement.PLACEBEFORE);
             } catch (eMove) {}
         }
+
+        // Capture ungraded composite into desaturated High Pass layer BEFORE adding LUT layers
+        var sharpenLayer = createHighPassSharpenLayer(group, sharpnessPct);
 
         var pct = Math.max(0, Math.min(100, Math.round(Number(__INTENSITY_PCT__))));
         if (pct === 0) {
@@ -290,6 +346,13 @@
             createCurvesAdjustment("CB Fine-Tune Curves", 64, 192);
             createColorBalanceAdjustment("CB Fine-Tune Balance", [0, 0, 0], [0, 0, 0], [0, 0, 0]);
             createVibranceAdjustment("CB Fine-Tune Vibrance", 0);
+        }
+
+        // Keep High Pass sharpening at the top of the ChromaBridge group (post-LUT luminance acutance)
+        if (sharpenLayer && group.layers.length > 1) {
+            try {
+                sharpenLayer.move(group.layers[0], ElementPlacement.PLACEBEFORE);
+            } catch (eTop) {}
         }
 
         try {
