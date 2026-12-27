@@ -1,11 +1,22 @@
-import React, { useEffect, useState } from "react";
-import { Minus, Plus, Printer, RefreshCw, X } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  ExternalLink,
+  Eye,
+  History,
+  Minus,
+  Plus,
+  Printer,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import type {
   PaperSizePreset,
   PrinterInfo,
   PrintFitMode,
   PrintJobConfig,
+  PrintMediaType,
   PrintOrientation,
 } from "../types/chroma";
 
@@ -13,9 +24,14 @@ interface PrintModalProps {
   defaultPrinterName: string;
   defaultPaperSize: string;
   hasActiveOverlays: boolean;
-  alreadyRenderedPath: string | null;
   targetLabel: string;
   onPrint: (job: PrintJobConfig, includeOverlays: boolean) => Promise<void>;
+  onPreviewPrintFile: (
+    job: PrintJobConfig,
+    includeOverlays: boolean
+  ) => Promise<void>;
+  onOpenLastPrintPreview: (job: PrintJobConfig) => Promise<void>;
+  onStatusToast?: (msg: string, isError?: boolean) => void;
   onClose: () => void;
 }
 
@@ -23,9 +39,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   defaultPrinterName,
   defaultPaperSize,
   hasActiveOverlays,
-  alreadyRenderedPath,
   targetLabel,
   onPrint,
+  onPreviewPrintFile,
+  onOpenLastPrintPreview,
+  onStatusToast,
   onClose,
 }) => {
   const [printers, setPrinters] = useState<PrinterInfo[]>([]);
@@ -41,13 +59,15 @@ export const PrintModal: React.FC<PrintModalProps> = ({
       : "4x6") as PaperSizePreset
   );
   const [fitMode, setFitMode] = useState<PrintFitMode>("fill_borderless");
+  const [mediaType, setMediaType] = useState<PrintMediaType>("auto_photo");
   const [orientation, setOrientation] = useState<PrintOrientation>("auto");
   const [copies, setCopies] = useState<number>(1);
   const [includeOverlays, setIncludeOverlays] =
     useState<boolean>(hasActiveOverlays);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [previewing, setPreviewing] = useState<boolean>(false);
 
-  const refreshPrinters = async () => {
+  const refreshPrinters = useCallback(async () => {
     setLoadingPrinters(true);
     setPrinterError(null);
     try {
@@ -65,27 +85,56 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     } finally {
       setLoadingPrinters(false);
     }
-  };
+  }, [defaultPrinterName]);
 
   useEffect(() => {
-    refreshPrinters();
-  }, []);
+    void refreshPrinters();
+  }, [refreshPrinters]);
+
+  const buildJob = (): PrintJobConfig => ({
+    printerName,
+    paperSize,
+    fitMode,
+    orientation,
+    copies,
+    mediaType,
+  });
+
+  const handleOpenDriverProperties = async () => {
+    if (!printerName.trim()) return;
+    try {
+      await chromaApi.openPrinterDriverProperties(printerName);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const handlePreviewFile = async () => {
+    setPreviewing(true);
+    try {
+      await onPreviewPrintFile(buildJob(), includeOverlays);
+      onClose();
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const handleOpenLastFile = async () => {
+    setPreviewing(true);
+    try {
+      await onOpenLastPrintPreview(buildJob());
+      onClose();
+    } finally {
+      setPreviewing(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!printerName.trim()) return;
     setSubmitting(true);
     try {
-      await onPrint(
-        {
-          printerName,
-          paperSize,
-          fitMode,
-          orientation,
-          copies,
-        },
-        includeOverlays
-      );
+      await onPrint(buildJob(), includeOverlays);
       onClose();
     } finally {
       setSubmitting(false);
@@ -96,9 +145,9 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3">
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-[356px] bg-[#242424] border border-[#3e3e3e] rounded-md shadow-2xl overflow-hidden"
+        className="w-full max-w-[384px] max-h-[90vh] flex flex-col bg-[#242424] border border-[#3e3e3e] rounded-md shadow-2xl overflow-hidden"
       >
-        <div className="flex items-center justify-between px-3 py-2 bg-[#1d1d1d] border-b border-[#333333]">
+        <div className="flex items-center justify-between px-3 py-2 bg-[#1d1d1d] border-b border-[#333333] shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <Printer className="w-3.5 h-3.5 text-[#6cb2ff] shrink-0" />
             <h2 className="text-[12px] font-semibold text-[#ebebeb] truncate">
@@ -114,14 +163,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </button>
         </div>
 
-        <div className="p-3 space-y-2.5 text-[11px]">
-          {/* OS Printer Dropdown */}
-          <div className="space-y-1">
+        <div className="p-3 space-y-2.5 text-[11px] overflow-y-auto">
+          {/* OS Printer Dropdown + Native Driver Properties */}
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[#dcdcdc] font-medium">Printer</span>
               <button
                 type="button"
-                onClick={refreshPrinters}
+                onClick={() => void refreshPrinters()}
                 className="flex items-center gap-1 text-[10px] text-[#8bc2ff] hover:underline cursor-pointer"
               >
                 <RefreshCw
@@ -154,6 +203,18 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                   : printerError ?? "No installed printers detected."}
               </div>
             )}
+
+            <button
+              type="button"
+              disabled={!printerName.trim()}
+              onClick={() => void handleOpenDriverProperties()}
+              title="Launch Windows Printing Preferences to inspect Photo Paper Type & Borderless settings"
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#1b2736] hover:bg-[#233447] disabled:opacity-45 border border-[#2f4c6e] text-[#b8dbff] font-medium text-[11px] cursor-pointer transition-colors"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>Printer Driver Properties</span>
+              <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
+            </button>
           </div>
 
           {/* Paper Size Preset */}
@@ -182,9 +243,27 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               className="px-2 py-1.5 rounded bg-[#171717] border border-[#3a3a3a] text-[#ebebeb]"
             >
               <option value="fill_borderless">
-                Fill / Borderless (Crop to fill)
+                Fill / Borderless (Full Bleed)
               </option>
               <option value="fit">Fit (Preserve full image)</option>
+            </select>
+          </div>
+
+          {/* Paper / Media Type */}
+          <div className="grid grid-cols-[92px_1fr] items-center gap-2">
+            <span className="text-[#cfcfcf]">Paper Type</span>
+            <select
+              value={mediaType}
+              onChange={(e) => setMediaType(e.target.value as PrintMediaType)}
+              className="px-2 py-1.5 rounded bg-[#171717] border border-[#3a3a3a] text-[#ebebeb]"
+            >
+              <option value="auto_photo">Auto Photo Paper (Glossy LUT)</option>
+              <option value="photo_glossy">Photo Paper Glossy</option>
+              <option value="photo_high_gloss">Ultra / High Gloss Photo</option>
+              <option value="photo_semi_gloss">Photo Paper Semi-Gloss</option>
+              <option value="photo_matte">Photo Paper Matte</option>
+              <option value="driver_default">Use Saved Driver Media</option>
+              <option value="plain">Plain Paper</option>
             </select>
           </div>
 
@@ -229,28 +308,46 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
 
           {/* Overlay Inclusion */}
-          {alreadyRenderedPath ? (
-            <div className="px-2 py-1.5 rounded bg-[#19241e] border border-[#2a4738] text-[10px] text-[#9de3c2]">
-              Printing saved output file (already graded & composited).
-            </div>
-          ) : (
-            hasActiveOverlays && (
-              <label className="flex items-center gap-2 pt-0.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeOverlays}
-                  onChange={(e) => setIncludeOverlays(e.target.checked)}
-                  className="accent-[#2680eb]"
-                />
-                <span className="text-[#d6d6d6]">
-                  Composite active Frame / Logo / QR Code on print
-                </span>
-              </label>
-            )
+          {hasActiveOverlays && (
+            <label className="flex items-center gap-2 pt-0.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeOverlays}
+                onChange={(e) => setIncludeOverlays(e.target.checked)}
+                className="accent-[#2680eb]"
+              />
+              <span className="text-[#d6d6d6]">
+                Composite active Frame / Logo / QR Code on print
+              </span>
+            </label>
           )}
+
+          {/* In-App Print Sheet Preview Actions */}
+          <div className="flex items-center gap-1.5 pt-1.5 border-t border-[#323232]">
+            <button
+              type="button"
+              disabled={submitting || previewing}
+              onClick={() => void handlePreviewFile()}
+              title="Open in-app Print Sheet Preview with 3mm Bleed Guide and App-Display comparison"
+              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#263445] hover:bg-[#304258] border border-[#3d5a7d] text-[#d6eaff] text-[10.5px] font-semibold cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#8bc2ff] shrink-0" />
+              <span>Preview Print File</span>
+            </button>
+            <button
+              type="button"
+              disabled={previewing}
+              onClick={() => void handleOpenLastFile()}
+              title="Open the most recently generated print file inside ChromaBridge"
+              className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#2b2b2b] hover:bg-[#373737] border border-[#444444] text-[#dcdcdc] text-[10.5px] font-medium cursor-pointer"
+            >
+              <History className="w-3.5 h-3.5 text-[#b5b5b5] shrink-0" />
+              <span>Last Print</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center justify-end gap-1.5 px-3 py-2 bg-[#1d1d1d] border-t border-[#333333]">
+        <div className="flex items-center justify-end gap-1.5 px-3 py-2 bg-[#1d1d1d] border-t border-[#333333] shrink-0">
           <button
             type="button"
             onClick={onClose}

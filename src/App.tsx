@@ -13,6 +13,7 @@ import { LiveCaptureTab } from "./components/LiveCaptureTab";
 import { OverlayPanel } from "./components/OverlayPanel";
 import { FineTunePanel } from "./components/FineTunePanel";
 import { PrintModal } from "./components/PrintModal";
+import { PrintPreviewModal } from "./components/PrintPreviewModal";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   DEFAULT_FINE_TUNE,
@@ -30,6 +31,7 @@ import {
   type LiveFeedSelectionConfig,
   type LiveFilmstripItem,
   type LiveProcessingBehavior,
+  type LiveSceneAnalysisPayload,
   type LoadedImagePayload,
   type OverlayConfig,
   type OverlayPresetMeta,
@@ -37,7 +39,9 @@ import {
   type PaperSizePreset,
   type PhotoshopStatus,
   type PreviewLutPayload,
+  type PrintExecutionReport,
   type PrintJobConfig,
+  type PrintPreviewPayload,
   type ReferenceAnalysisPayload,
   type SavedLookMeta,
   type TetherCameraInfo,
@@ -217,9 +221,14 @@ export const App: React.FC = () => {
     fitMode: "fill_borderless",
     orientation: "auto",
     copies: 1,
+    mediaType: "auto_photo",
   });
   const [liveAutoRotate, setLiveAutoRotate] = useState<boolean>(true);
   const [liveManualRotationDeg, setLiveManualRotationDeg] = useState<number>(0);
+  const [liveAutoLighting, setLiveAutoLighting] = useState<boolean>(true);
+  const [liveGradeLocked, setLiveGradeLocked] = useState<boolean>(false);
+  const [liveSceneAnalysis, setLiveSceneAnalysis] =
+    useState<LiveSceneAnalysisPayload | null>(null);
   const [busyQuickPrinting, setBusyQuickPrinting] = useState<boolean>(false);
   const pendingTetherPrintJobRef = useRef<PrintJobConfig | null>(null);
   const [detectingFileName, setDetectingFileName] = useState<string | null>(
@@ -237,12 +246,20 @@ export const App: React.FC = () => {
     label: string;
     alreadyRenderedPath: string | null;
     sourcePath: string | null;
+    shotIndex: number;
   }>({
     open: false,
     label: "",
     alreadyRenderedPath: null,
     sourcePath: null,
+    shotIndex: 1,
   });
+  const [inAppPrintPreview, setInAppPrintPreview] = useState<{
+    payload: PrintPreviewPayload;
+    printJob: PrintJobConfig;
+    cacheNonce: number;
+    appDisplayDataUrl: string | null;
+  } | null>(null);
 
   // Settings & transient UI states
   const [settings, setSettings] = useState<AppSettings>({
@@ -553,7 +570,6 @@ export const App: React.FC = () => {
           const dyn = liveDynamicSettingsRef.current;
           (async () => {
             try {
-              let savedPath: string | null = null;
               if (outDir) {
                 const savedRes = await chromaApi.saveLivePhoto(
                   ev.sourcePath,
@@ -561,7 +577,6 @@ export const App: React.FC = () => {
                   ev.shotIndex,
                   { ...dyn, autoPrint: false }
                 );
-                savedPath = savedRes.savedPath;
                 setLiveFilmstrip((prev) =>
                   prev.map((it) =>
                     it.shotIndex === ev.shotIndex
@@ -575,20 +590,29 @@ export const App: React.FC = () => {
                   )
                 );
               }
-              await chromaApi.printImage({
-                alreadyRenderedPath: savedPath,
+              const rep = await chromaApi.printImage({
+                alreadyRenderedPath: null,
                 sourcePath: ev.sourcePath,
                 grade: dyn.grade,
                 fineTune: dyn.fineTune,
                 overlay: dyn.overlay,
                 printJob: queuedJob,
+                shotIndex: ev.shotIndex,
               });
               setLiveFilmstrip((prev) =>
                 prev.map((it) =>
                   it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
                 )
               );
-              showToast(`Printed to ${queuedJob.printerName}`);
+              if (rep.warning) {
+                showToast(rep.warning, true);
+              } else {
+                showToast(
+                  `Printed to ${queuedJob.printerName}${
+                    rep.borderlessApplied ? " (Borderless)" : ""
+                  }`
+                );
+              }
             } catch (err) {
               showToast(String(err), true);
             } finally {
@@ -622,20 +646,29 @@ export const App: React.FC = () => {
           const dyn = liveDynamicSettingsRef.current;
           chromaApi
             .printImage({
-              alreadyRenderedPath: ev.savedPath,
+              alreadyRenderedPath: null,
               sourcePath: ev.sourcePath,
               grade: dyn.grade,
               fineTune: dyn.fineTune,
               overlay: dyn.overlay,
               printJob: queuedJob,
+              shotIndex: ev.shotIndex,
             })
-            .then(() => {
+            .then((rep) => {
               setLiveFilmstrip((prev) =>
                 prev.map((it) =>
                   it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
                 )
               );
-              showToast(`Printed to ${queuedJob.printerName}`);
+              if (rep.warning) {
+                showToast(rep.warning, true);
+              } else {
+                showToast(
+                  `Printed to ${queuedJob.printerName}${
+                    rep.borderlessApplied ? " (Borderless)" : ""
+                  }`
+                );
+              }
             })
             .catch((err) => showToast(String(err), true))
             .finally(() => setBusyQuickPrinting(false));
@@ -697,7 +730,7 @@ export const App: React.FC = () => {
 
   // Recompute fast 17x17x17 base 3D LUT in Rust whenever target image, mode, or base match parameters change
   useEffect(() => {
-    if (!loadedImage) return;
+    if (!loadedImage && !liveSceneAnalysis) return;
     let cancelled = false;
     chromaApi
       .computePreviewLut(activeGradeSpec)
@@ -1072,6 +1105,8 @@ export const App: React.FC = () => {
       setInspectingStillWhileLive(false);
       setDetectingFileName(null);
       setLiveManualRotationDeg(0);
+      setLiveSceneAnalysis(null);
+      setLiveGradeLocked(false);
       showToast("USB camera disconnected");
     }
   };
@@ -1104,21 +1139,45 @@ export const App: React.FC = () => {
     setActiveFeedSelection(null);
     setInspectingStillWhileLive(false);
     setLiveManualRotationDeg(0);
+    setLiveSceneAnalysis(null);
+    setLiveGradeLocked(false);
     showToast("Camera feed disconnected");
   };
 
-  const handleAnalyzeLiveSceneFrame = useCallback(
-    async (dataUrl: string, label: string) => {
+  const activeGradeSpecRef = useRef<GradeSpec>(activeGradeSpec);
+  activeGradeSpecRef.current = activeGradeSpec;
+
+  const handleContinuousAnalyzeProbe = useCallback(
+    async (probeDataUrl: string, resetSmoothing = false) => {
       try {
-        const payload = await chromaApi.loadClipboardImage(dataUrl, label);
-        setLoadedImage(payload);
-        setProposals(payload.proposals);
+        const res = await chromaApi.analyzeLiveFrame(
+          probeDataUrl,
+          activeGradeSpecRef.current,
+          resetSmoothing
+        );
+        setLiveSceneAnalysis(res);
+        setPreviewLut(res.previewLut);
+        setProposals(res.proposals);
       } catch {
-        // Non-fatal background calibration
+        // Non-fatal background live analysis tick
       }
     },
     []
   );
+
+  const handleToggleAutoLighting = useCallback(() => {
+    setLiveAutoLighting((prev) => {
+      const next = !prev;
+      if (next) {
+        setLiveGradeLocked(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleGradeLocked = useCallback(() => {
+    setLiveGradeLocked((prev) => !prev);
+  }, []);
 
   const handleCaptureLiveSnapshot = useCallback(
     async (
@@ -1256,13 +1315,15 @@ export const App: React.FC = () => {
           );
         }
 
-        await chromaApi.printImage({
-          alreadyRenderedPath: renderedPath,
+        // Always render fresh from the ungraded `item.sourcePath` with active screen sliders, LUT & overlays!
+        const rep = await chromaApi.printImage({
+          alreadyRenderedPath: item.sourcePath ? null : renderedPath,
           sourcePath: item.sourcePath,
           grade: activeGradeSpec,
           fineTune,
           overlay: hasAnyActiveOverlay ? overlayConfig : null,
           printJob: job,
+          shotIndex: item.shotIndex,
         });
 
         setLiveFilmstrip((prev) =>
@@ -1275,7 +1336,15 @@ export const App: React.FC = () => {
           lastPrinterName: job.printerName,
           lastPaperSize: job.paperSize,
         }));
-        showToast(`Printed to ${job.printerName}`);
+        if (rep.warning) {
+          showToast(rep.warning, true);
+        } else {
+          showToast(
+            `Sent to ${job.printerName}${
+              rep.borderlessApplied ? " (Borderless)" : ""
+            }`
+          );
+        }
       } catch (err) {
         showToast(String(err), true);
       } finally {
@@ -1339,6 +1408,93 @@ export const App: React.FC = () => {
     setLiveAutoPrintJob(next);
   }, []);
 
+  const captureAppDisplaySnapshot = useCallback((): string | null => {
+    try {
+      const canvases = Array.from(document.querySelectorAll("canvas"));
+      const activeCanvas = canvases.find(
+        (c) => c.width > 64 && c.height > 64 && c.offsetParent !== null
+      );
+      if (activeCanvas) {
+        return activeCanvas.toDataURL("image/jpeg", 0.93);
+      }
+    } catch {
+      // Fallback to proxy data URL
+    }
+    return loadedImage?.proxyDataUrl ?? null;
+  }, [loadedImage?.proxyDataUrl]);
+
+  const openInAppPreviewModal = useCallback(
+    (payload: PrintPreviewPayload, job: PrintJobConfig) => {
+      setInAppPrintPreview({
+        payload,
+        printJob: job,
+        cacheNonce: Date.now(),
+        appDisplayDataUrl: captureAppDisplaySnapshot(),
+      });
+    },
+    [captureAppDisplaySnapshot]
+  );
+
+  const handleOpenLastPrintPreview = useCallback(
+    async (job: PrintJobConfig) => {
+      try {
+        const payload = await chromaApi.getLastPrintPreview(job);
+        openInAppPreviewModal(payload, job);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [openInAppPreviewModal, showToast]
+  );
+
+  const handlePreviewLivePrintFile = useCallback(
+    async (
+      job: PrintJobConfig,
+      latestShot: LiveFilmstripItem | null,
+      liveFrameGetter: () => string | null
+    ) => {
+      try {
+        if (latestShot) {
+          const payload = await chromaApi.generatePrintPreview({
+            alreadyRenderedPath: null,
+            sourcePath: latestShot.sourcePath,
+            grade: activeGradeSpec,
+            fineTune,
+            overlay: hasAnyActiveOverlay ? overlayConfig : null,
+            printJob: job,
+            shotIndex: latestShot.shotIndex,
+          });
+          openInAppPreviewModal(payload, job);
+          return;
+        }
+        const frameUrl = liveFrameGetter();
+        if (frameUrl) {
+          await chromaApi.loadClipboardImage(frameUrl, "Live_Print_Preview.jpg");
+        }
+        const payload = await chromaApi.generatePrintPreview({
+          alreadyRenderedPath: null,
+          sourcePath: null,
+          grade: activeGradeSpec,
+          fineTune,
+          overlay: hasAnyActiveOverlay ? overlayConfig : null,
+          printJob: job,
+          shotIndex: 1,
+        });
+        openInAppPreviewModal(payload, job);
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [
+      activeGradeSpec,
+      fineTune,
+      hasAnyActiveOverlay,
+      overlayConfig,
+      openInAppPreviewModal,
+      showToast,
+    ]
+  );
+
   const handleRotateLiveStep = useCallback((deltaDeg: number) => {
     setLiveManualRotationDeg((d) => (((d + deltaDeg) % 360) + 360) % 360);
   }, []);
@@ -1393,6 +1549,7 @@ export const App: React.FC = () => {
       label: loadedImage.sourceLabel,
       alreadyRenderedPath: null,
       sourcePath: localSourcePath,
+      shotIndex: activeLiveShotIndex ?? 1,
     });
   };
 
@@ -1400,8 +1557,9 @@ export const App: React.FC = () => {
     setPrintModalTarget({
       open: true,
       label: `#${String(item.shotIndex).padStart(3, "0")} ${item.fileName}`,
-      alreadyRenderedPath: item.savedPath,
+      alreadyRenderedPath: item.sourcePath ? null : item.savedPath,
       sourcePath: item.sourcePath,
+      shotIndex: item.shotIndex,
     });
   };
 
@@ -1411,24 +1569,94 @@ export const App: React.FC = () => {
   ) => {
     showToast(`Printing to ${job.printerName}...`);
     try {
-      const msg = await chromaApi.printImage({
+      const rep = await chromaApi.printImage({
         alreadyRenderedPath: printModalTarget.alreadyRenderedPath,
         sourcePath: printModalTarget.sourcePath,
         grade: activeGradeSpec,
         fineTune,
         overlay: includeOverlays ? overlayConfig : null,
         printJob: job,
+        shotIndex: printModalTarget.shotIndex,
       });
       setSettings((prev) => ({
         ...prev,
         lastPrinterName: job.printerName,
         lastPaperSize: job.paperSize,
       }));
-      showToast(msg);
+      setLiveAutoPrintJob((prev) =>
+        prev.printerName === job.printerName || !prev.printerName
+          ? {
+              ...prev,
+              printerName: job.printerName,
+              paperSize: job.paperSize,
+              mediaType: job.mediaType ?? prev.mediaType,
+            }
+          : prev
+      );
+      if (rep.warning) {
+        showToast(rep.warning, true);
+      } else {
+        showToast(
+          `Sent to ${rep.printerName}${
+            rep.borderlessApplied ? " (Borderless)" : ""
+          }`
+        );
+      }
     } catch (err) {
       showToast(String(err), true);
     }
   };
+
+  const handleExecutePreviewPrintFile = async (
+    job: PrintJobConfig,
+    includeOverlays: boolean
+  ) => {
+    try {
+      const payload = await chromaApi.generatePrintPreview({
+        alreadyRenderedPath: printModalTarget.alreadyRenderedPath,
+        sourcePath: printModalTarget.sourcePath,
+        grade: activeGradeSpec,
+        fineTune,
+        overlay: includeOverlays ? overlayConfig : null,
+        printJob: job,
+        shotIndex: printModalTarget.shotIndex,
+      });
+      openInAppPreviewModal(payload, job);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handlePrintExistingPreviewFile = useCallback(
+    async (
+      filePath: string,
+      job: PrintJobConfig
+    ): Promise<PrintExecutionReport | null> => {
+      showToast(`Sending previewed print file to ${job.printerName}...`);
+      try {
+        const rep = await chromaApi.printExistingPreviewFile(filePath, job);
+        setSettings((prev) => ({
+          ...prev,
+          lastPrinterName: job.printerName,
+          lastPaperSize: job.paperSize,
+        }));
+        if (rep.warning) {
+          showToast(rep.warning, true);
+        } else {
+          showToast(
+            `Sent to ${rep.printerName}${
+              rep.borderlessApplied ? " (Borderless)" : ""
+            }`
+          );
+        }
+        return rep;
+      } catch (err) {
+        showToast(String(err), true);
+        return null;
+      }
+    },
+    [showToast]
+  );
 
   const handleExportCube = async () => {
     const defaultName = previewLut?.gradeTitle ?? "ChromaBridge_Grade";
@@ -1490,6 +1718,16 @@ export const App: React.FC = () => {
     [liveFilmstrip, activeLiveShotIndex]
   );
 
+  const isViewingLiveStream =
+    (tetherSession.connected || Boolean(activeFeedSelection)) &&
+    !inspectingStillWhileLive;
+
+  const activeDiagnostics =
+    (isViewingLiveStream ? liveSceneAnalysis?.diagnostics : null) ??
+    loadedImage?.diagnostics ??
+    liveSceneAnalysis?.diagnostics ??
+    null;
+
   return (
     <div className="flex flex-col h-screen w-screen bg-[#1b1b1b] text-[#ebebeb] overflow-hidden">
       <TopToolbar
@@ -1524,6 +1762,15 @@ export const App: React.FC = () => {
             busyQuickPrinting={busyQuickPrinting}
             quickPrintJob={liveAutoPrintJob}
             onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            onPreviewLivePrintFile={handlePreviewLivePrintFile}
+            onOpenLastPrintPreview={(job) => void handleOpenLastPrintPreview(job)}
+            onStatusToast={showToast}
+            liveSceneAnalysis={liveSceneAnalysis}
+            autoLightingEnabled={liveAutoLighting}
+            gradeLocked={liveGradeLocked}
+            onToggleAutoLighting={handleToggleAutoLighting}
+            onToggleGradeLocked={handleToggleGradeLocked}
+            onContinuousAnalyzeProbe={handleContinuousAnalyzeProbe}
             autoRotate={liveAutoRotate}
             manualRotationDeg={liveManualRotationDeg}
             onToggleAutoRotate={() => setLiveAutoRotate((v) => !v)}
@@ -1537,7 +1784,6 @@ export const App: React.FC = () => {
             onDisconnect={handleDisconnectTetherCamera}
             onTriggerShutter={handleTriggerTetherShutter}
             onDirectPrintFromLiveCam={handleDirectPrintFromTetherLiveCam}
-            onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
             onSelectLiveShot={handleSelectLiveShot}
             onSaveLiveShot={handleSaveLivePendingShot}
             onQuickPrintLiveShot={handleQuickPrintLiveShot}
@@ -1555,6 +1801,15 @@ export const App: React.FC = () => {
             busyQuickPrinting={busyQuickPrinting}
             quickPrintJob={liveAutoPrintJob}
             onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            onPreviewLivePrintFile={handlePreviewLivePrintFile}
+            onOpenLastPrintPreview={(job) => void handleOpenLastPrintPreview(job)}
+            onStatusToast={showToast}
+            liveSceneAnalysis={liveSceneAnalysis}
+            autoLightingEnabled={liveAutoLighting}
+            gradeLocked={liveGradeLocked}
+            onToggleAutoLighting={handleToggleAutoLighting}
+            onToggleGradeLocked={handleToggleGradeLocked}
+            onContinuousAnalyzeProbe={handleContinuousAnalyzeProbe}
             autoRotate={liveAutoRotate}
             manualRotationDeg={liveManualRotationDeg}
             onToggleAutoRotate={() => setLiveAutoRotate((v) => !v)}
@@ -1566,7 +1821,6 @@ export const App: React.FC = () => {
             onResizeStackedHeight={setStackedPreviewHeight}
             onToggleExpand={() => setIsPreviewExpanded((e) => !e)}
             onDisconnect={handleDisconnectCameraFeed}
-            onAnalyzeSceneFrame={handleAnalyzeLiveSceneFrame}
             onCaptureSnapshot={handleCaptureLiveSnapshot}
             onDirectPrintLatestShot={handleDirectPrintLiveShot}
             onSelectLiveShot={handleSelectLiveShot}
@@ -1594,6 +1848,24 @@ export const App: React.FC = () => {
             quickPrintJob={liveAutoPrintJob}
             busyQuickPrinting={busyQuickPrinting}
             onChangeQuickPrintJob={handleUpdateQuickPrintJob}
+            onStatusToast={showToast}
+            onOpenLastPrintPreview={(job) => void handleOpenLastPrintPreview(job)}
+            onPreviewPrintActiveLiveShot={(job) => {
+              const target =
+                selectedPendingLiveShot ?? liveFilmstrip[0] ?? null;
+              chromaApi
+                .generatePrintPreview({
+                  alreadyRenderedPath: null,
+                  sourcePath: target?.sourcePath ?? localSourcePath,
+                  grade: activeGradeSpec,
+                  fineTune,
+                  overlay: hasAnyActiveOverlay ? overlayConfig : null,
+                  printJob: job,
+                  shotIndex: target?.shotIndex ?? activeLiveShotIndex ?? 1,
+                })
+                .then((payload) => openInAppPreviewModal(payload, job))
+                .catch((err) => showToast(String(err), true));
+            }}
             onDirectPrintActiveLiveShot={(job) => {
               const target =
                 selectedPendingLiveShot ?? liveFilmstrip[0] ?? null;
@@ -1627,7 +1899,7 @@ export const App: React.FC = () => {
                 : "flex-1"
             }`}
           >
-            <DiagnosticsStrip diagnostics={loadedImage?.diagnostics ?? null} />
+            <DiagnosticsStrip diagnostics={activeDiagnostics} />
 
             {/* 4-Tab Mode Bar */}
             <nav className="grid grid-cols-4 bg-[#222222] border-b border-[#333333] shrink-0">
@@ -1674,7 +1946,7 @@ export const App: React.FC = () => {
                   skinProtection={adaptiveSkinProt}
                   aiRefinement={aiRefinement}
                   busyAi={busyAi}
-                  hasImage={Boolean(loadedImage)}
+                  hasImage={Boolean(loadedImage || liveSceneAnalysis)}
                   hasApiKey={Boolean(settings.geminiApiKey.trim())}
                   onSelectStyle={(style, recSkin, recSharpness) => {
                     setAdaptiveStyle(style);
@@ -1955,12 +2227,26 @@ export const App: React.FC = () => {
           defaultPrinterName={settings.lastPrinterName}
           defaultPaperSize={settings.lastPaperSize}
           hasActiveOverlays={hasAnyActiveOverlay}
-          alreadyRenderedPath={printModalTarget.alreadyRenderedPath}
           targetLabel={printModalTarget.label}
           onPrint={handleExecutePrint}
+          onPreviewPrintFile={handleExecutePreviewPrintFile}
+          onOpenLastPrintPreview={handleOpenLastPrintPreview}
+          onStatusToast={showToast}
           onClose={() =>
             setPrintModalTarget((prev) => ({ ...prev, open: false }))
           }
+        />
+      )}
+
+      {inAppPrintPreview && (
+        <PrintPreviewModal
+          preview={inAppPrintPreview.payload}
+          cacheNonce={inAppPrintPreview.cacheNonce}
+          printJob={inAppPrintPreview.printJob}
+          appDisplayDataUrl={inAppPrintPreview.appDisplayDataUrl}
+          onPrintExistingFile={handlePrintExistingPreviewFile}
+          onStatusToast={showToast}
+          onClose={() => setInAppPrintPreview(null)}
         />
       )}
 

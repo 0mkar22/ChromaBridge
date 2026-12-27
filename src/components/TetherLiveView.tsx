@@ -13,6 +13,8 @@ import {
   Eye,
   Grid3x3,
   GripHorizontal,
+  Lock,
+  LockOpen,
   Maximize2,
   Minimize2,
   MoveHorizontal,
@@ -24,6 +26,7 @@ import {
   RotateCw,
   Save,
   Sparkles,
+  SunMedium,
   Usb,
   ZoomIn,
 } from "lucide-react";
@@ -34,6 +37,7 @@ import type {
   Anchor9,
   FineTuneParams,
   LiveFilmstripItem,
+  LiveSceneAnalysisPayload,
   OverlayConfig,
   OverlayVisualAssets,
   PreviewLutPayload,
@@ -54,6 +58,22 @@ interface TetherLiveViewProps {
   busyQuickPrinting: boolean;
   quickPrintJob: PrintJobConfig;
   onChangeQuickPrintJob: (next: PrintJobConfig) => void;
+  onPreviewLivePrintFile?: (
+    job: PrintJobConfig,
+    latestShot: LiveFilmstripItem | null,
+    liveFrameGetter: () => string | null
+  ) => void;
+  onOpenLastPrintPreview?: (job: PrintJobConfig) => void;
+  onStatusToast?: (msg: string, isError?: boolean) => void;
+  liveSceneAnalysis: LiveSceneAnalysisPayload | null;
+  autoLightingEnabled: boolean;
+  gradeLocked: boolean;
+  onToggleAutoLighting: () => void;
+  onToggleGradeLocked: () => void;
+  onContinuousAnalyzeProbe: (
+    probeDataUrl: string,
+    resetSmoothing?: boolean
+  ) => Promise<void>;
   autoRotate: boolean;
   manualRotationDeg: number;
   onToggleAutoRotate: () => void;
@@ -71,7 +91,6 @@ interface TetherLiveViewProps {
     forceNewCapture: boolean,
     fallbackEvfGetter: () => string | null
   ) => void;
-  onAnalyzeSceneFrame: (dataUrl: string, label: string) => void;
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
@@ -178,6 +197,15 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   busyQuickPrinting,
   quickPrintJob,
   onChangeQuickPrintJob,
+  onPreviewLivePrintFile,
+  onOpenLastPrintPreview,
+  onStatusToast,
+  liveSceneAnalysis,
+  autoLightingEnabled,
+  gradeLocked,
+  onToggleAutoLighting,
+  onToggleGradeLocked,
+  onContinuousAnalyzeProbe,
   autoRotate,
   manualRotationDeg,
   onToggleAutoRotate,
@@ -191,7 +219,6 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   onDisconnect,
   onTriggerShutter,
   onDirectPrintFromLiveCam,
-  onAnalyzeSceneFrame,
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
@@ -227,6 +254,9 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   const pendingPacketRef = useRef<{ rotationDeg: number; blob: Blob } | null>(
     null
   );
+  const latestEvfBlobRef = useRef<Blob | null>(null);
+  const continuousAnalyzeRef = useRef(onContinuousAnalyzeProbe);
+  continuousAnalyzeRef.current = onContinuousAnalyzeProbe;
   const receivedFramesRef = useRef<number>(0);
   const fpsWindowFramesRef = useRef<number>(0);
   const fpsWindowStartRef = useRef<number>(performance.now());
@@ -362,6 +392,47 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
     return dataUrl;
   }, [renderCurrentTexture]);
 
+  // Offscreen 256px EVF probe (never touches the visible WebGL2 canvas so 15-30 FPS preview never blinks)
+  const grabEvfProbe256DataUrl = useCallback(async (): Promise<
+    string | null
+  > => {
+    const blob = latestEvfBlobRef.current;
+    if (!blob) return null;
+    try {
+      const bmp = await createImageBitmap(blob);
+      let srcW = bmp.width;
+      let srcH = bmp.height;
+      const longest = Math.max(srcW, srcH);
+      if (longest > 256) {
+        const scale = 256 / longest;
+        srcW = Math.max(16, Math.round(srcW * scale));
+        srcH = Math.max(16, Math.round(srcH * scale));
+      }
+      const rot = effectiveRotationRef.current;
+      const swapped = rot === 90 || rot === 270;
+      const outW = swapped ? srcH : srcW;
+      const outH = swapped ? srcW : srcH;
+
+      const offscreen = document.createElement("canvas");
+      offscreen.width = outW;
+      offscreen.height = outH;
+      const ctx = offscreen.getContext("2d");
+      if (!ctx) {
+        bmp.close();
+        return null;
+      }
+      ctx.save();
+      ctx.translate(outW * 0.5, outH * 0.5);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(bmp, -srcW * 0.5, -srcH * 0.5, srcW, srcH);
+      ctx.restore();
+      bmp.close();
+      return offscreen.toDataURL("image/jpeg", 0.84);
+    } catch {
+      return null;
+    }
+  }, []);
+
   // Subscribe to instant orientation updates from captured USB photos (critical for Sony Alpha bodies)
   useEffect(() => {
     let disposed = false;
@@ -412,6 +483,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
         }
 
         rawFrameDimsRef.current = { w: bitmap.width, h: bitmap.height };
+        latestEvfBlobRef.current = pkt.blob;
         if (sensorRotationRef.current !== pkt.rotationDeg) {
           sensorRotationRef.current = pkt.rotationDeg;
           setSensorRotationDeg(pkt.rotationDeg);
@@ -444,16 +516,14 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
           setHasFirstFrame(true);
         }
 
-        // Calibrate Adaptive Auto-Grade histogram from the 4th settled EVF frame
-        if (!autoCalibratedRef.current && receivedFramesRef.current === 4) {
+        // Initial immediate lighting calibration on the 3rd settled EVF frame
+        if (!autoCalibratedRef.current && receivedFramesRef.current === 3) {
           autoCalibratedRef.current = true;
-          const sceneUrl = grabCurrentEvfDataUrl();
-          if (sceneUrl) {
-            onAnalyzeSceneFrame(
-              sceneUrl,
-              `${session.cameraModel ?? "USB Camera"} (EVF)`
-            );
-          }
+          void grabEvfProbe256DataUrl().then((probeUrl) => {
+            if (probeUrl && !cancelled) {
+              void continuousAnalyzeRef.current(probeUrl, true);
+            }
+          });
         }
 
         fpsWindowFramesRef.current += 1;
@@ -495,6 +565,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
     return () => {
       cancelled = true;
       pendingPacketRef.current = null;
+      latestEvfBlobRef.current = null;
       chromaApi.stopTetherLiveView().catch(() => {});
     };
   }, [
@@ -504,8 +575,62 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
     session.supportsLiveView,
     retryNonce,
     syncCanvasDimensionsForRotation,
-    grabCurrentEvfDataUrl,
-    onAnalyzeSceneFrame,
+    grabEvfProbe256DataUrl,
+  ]);
+
+  // Continuous Real-Time EVF Scene & Lighting Loop (~550ms throttled, pauses during full-res USB photo transfer)
+  useEffect(() => {
+    if (
+      !session.connected ||
+      !session.supportsLiveView ||
+      !hasFirstFrame ||
+      Boolean(streamError) ||
+      Boolean(transferringFileName) ||
+      !autoLightingEnabled ||
+      gradeLocked
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const runEvfLightingTick = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const probeUrl = await grabEvfProbe256DataUrl();
+        if (probeUrl && !cancelled) {
+          await continuousAnalyzeRef.current(probeUrl, false);
+        }
+      } catch {
+        // Ignore transient probe errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const immediate = setTimeout(() => {
+      void runEvfLightingTick();
+    }, 160);
+    const interval = setInterval(() => {
+      void runEvfLightingTick();
+    }, 550);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(immediate);
+      clearInterval(interval);
+    };
+  }, [
+    session.connected,
+    session.supportsLiveView,
+    hasFirstFrame,
+    streamError,
+    transferringFileName,
+    autoLightingEnabled,
+    gradeLocked,
+    grabEvfProbe256DataUrl,
   ]);
 
   const syncFittedBox = useCallback(() => {
@@ -969,6 +1094,51 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
               )}
             </div>
 
+            {/* Real-Time Scene & Lighting Diagnostic HUD */}
+            {session.supportsLiveView && hasFirstFrame && liveSceneAnalysis && (
+              <div className="absolute top-9 left-2.5 flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded bg-[#141414]/90 border border-[#363636] text-[10.5px] text-[#e8e8e8] shadow-[0_4px_14px_rgba(0,0,0,0.5)] max-w-[68%] pointer-events-none z-10">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    gradeLocked
+                      ? "bg-[#ffb547]"
+                      : autoLightingEnabled
+                      ? "bg-[#2d9d78] animate-pulse"
+                      : "bg-[#7a7a7a]"
+                  }`}
+                />
+                <span className="font-semibold text-[#9ed0ff]">
+                  {liveSceneAnalysis.sceneLighting}
+                </span>
+                <span className="text-[#666666]">·</span>
+                <span className="text-[#dcdcdc] tabular-nums">
+                  {liveSceneAnalysis.exposureStatus} (L*{" "}
+                  {Math.round(
+                    liveSceneAnalysis.diagnostics.brightnessScore ??
+                      liveSceneAnalysis.diagnostics.meanLuma
+                  )}
+                  )
+                </span>
+                <span className="text-[#666666] hidden sm:inline">·</span>
+                <span className="text-[#cfcfcf] tabular-nums hidden sm:inline">
+                  WB{" "}
+                  {liveSceneAnalysis.diagnostics.neutralCastB >= 0 ? "+" : ""}
+                  {Math.round(liveSceneAnalysis.diagnostics.neutralCastB)}b*
+                </span>
+                <span className="text-[#666666] hidden md:inline">·</span>
+                <span className="text-[#cfcfcf] tabular-nums hidden md:inline">
+                  Shp{" "}
+                  {Math.round(
+                    liveSceneAnalysis.diagnostics.sharpnessScore ?? 0
+                  )}
+                </span>
+                {gradeLocked && (
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded bg-[#422e14] border border-[#755122] text-[#ffd48a] text-[9.5px] font-semibold">
+                    LOCKED
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
               {session.supportsLiveView && (
                 <>
@@ -1110,9 +1280,9 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
               )}
             </div>
 
-            {/* Bottom Remote Shutter, Direct Print & Scene Analyze Bar */}
-            <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none">
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#b4b4b4] border border-[#2f2f2f] hidden md:inline-block">
+            {/* Enlarged Shoot-Ready Bottom Action Bar (48px-52px height, responsive wrap) */}
+            <div className="absolute bottom-3 inset-x-3 flex items-end justify-between gap-2 pointer-events-none z-20">
+              <span className="px-2 py-1 rounded bg-[#121212]/88 text-[10.5px] text-[#bdbdbd] border border-[#2f2f2f] hidden xl:inline-block">
                 {zoom2x
                   ? "2× Focus Check (Drag to Pan)"
                   : liveGradeEnabled
@@ -1120,21 +1290,58 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
                   : "Raw Sensor EVF"}
               </span>
 
-              <div className="flex items-center gap-1.5 pointer-events-auto mx-auto">
+              <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 pointer-events-auto mx-auto max-w-full">
                 {session.supportsLiveView && hasFirstFrame && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const sceneUrl = grabCurrentEvfDataUrl();
-                      if (sceneUrl) {
-                        onAnalyzeSceneFrame(sceneUrl, `${modelTitle} (EVF)`);
+                  <div className="flex items-stretch min-h-[48px] sm:min-h-[50px] rounded-full bg-[#181818]/96 border border-[#454545] shadow-[0_8px_24px_rgba(0,0,0,0.62)] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={onToggleAutoLighting}
+                      title="Continuously analyze live camera EVF lighting & scene in real time with flicker-free EMA smoothing"
+                      className={`flex items-center gap-2 px-5 py-3 text-[15px] font-semibold leading-none cursor-pointer transition-colors ${
+                        autoLightingEnabled && !gradeLocked
+                          ? "bg-[#173026] hover:bg-[#1e3d31] text-[#a7f5d0]"
+                          : "bg-[#1a1a1a] hover:bg-[#262626] text-[#e0e0e0]"
+                      }`}
+                    >
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                          autoLightingEnabled && !gradeLocked
+                            ? "bg-[#2d9d78] animate-pulse"
+                            : autoLightingEnabled && gradeLocked
+                            ? "bg-[#e68619]"
+                            : "bg-[#6e6e6e]"
+                        }`}
+                      />
+                      <SunMedium className="w-[18px] h-[18px] shrink-0" />
+                      <span className="whitespace-nowrap">
+                        Auto Lighting: {autoLightingEnabled ? "ON" : "OFF"}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onToggleGradeLocked}
+                      title={
+                        gradeLocked
+                          ? "Grade is FROZEN — click to unlock continuous EVF lighting updates"
+                          : "Freeze current color grade right before releasing the shutter"
                       }
-                    }}
-                    title="Calibrate Adaptive Auto-Grade & Histogram from current EVF frame"
-                    className="px-2.5 py-1.5 rounded-full bg-[#181818]/95 hover:bg-[#282828] border border-[#3e3e3e] text-[10.5px] text-[#dcdcdc] cursor-pointer shadow-md"
-                  >
-                    Analyze Scene
-                  </button>
+                      className={`flex items-center gap-1.5 px-4 py-3 text-[14px] font-semibold leading-none border-l border-[#3c3c3c] cursor-pointer transition-colors ${
+                        gradeLocked
+                          ? "bg-[#3d2a12] hover:bg-[#4d3517] text-[#ffd48a]"
+                          : "bg-[#1d1d1d] hover:bg-[#292929] text-[#dcdcdc]"
+                      }`}
+                    >
+                      {gradeLocked ? (
+                        <Lock className="w-[18px] h-[18px] text-[#ffb547] shrink-0" />
+                      ) : (
+                        <LockOpen className="w-[18px] h-[18px] text-[#b8b8b8] shrink-0" />
+                      )}
+                      <span className="whitespace-nowrap">
+                        {gradeLocked ? "Locked" : "Lock"}
+                      </span>
+                    </button>
+                  </div>
                 )}
 
                 <button
@@ -1142,19 +1349,32 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
                   disabled={busyShutter}
                   onClick={onTriggerShutter}
                   title="Trigger physical camera shutter over USB and auto-import full-res photo"
-                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#e34850] hover:bg-[#f2555d] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer shadow-[0_6px_18px_rgba(0,0,0,0.55)] transition-transform active:scale-95"
+                  className="min-h-[48px] sm:min-h-[50px] flex items-center gap-2.5 px-6 py-3 rounded-full bg-[#e34850] hover:bg-[#f2555d] active:bg-[#cc3b43] disabled:opacity-50 text-white font-semibold text-[15.5px] leading-none cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.62)] transition-all active:scale-[0.98]"
                 >
-                  <Aperture className="w-4 h-4 shrink-0" />
+                  <Aperture className="w-5 h-5 shrink-0" />
                   <span className="whitespace-nowrap">
                     {busyShutter ? "Releasing..." : "Capture Now"}
                   </span>
                 </button>
 
                 <LivePrintCluster
+                  size="lg"
                   printJob={quickPrintJob}
                   onChangePrintJob={onChangeQuickPrintJob}
                   busyPrinting={busyQuickPrinting}
                   disabled={busyShutter}
+                  onStatusToast={onStatusToast}
+                  onOpenLastPrintPreview={onOpenLastPrintPreview}
+                  onPreviewPrintFile={
+                    onPreviewLivePrintFile
+                      ? (job) =>
+                          onPreviewLivePrintFile(
+                            job,
+                            latestShot,
+                            grabCurrentEvfDataUrl
+                          )
+                      : undefined
+                  }
                   buttonLabel={
                     latestShot
                       ? `Print #${String(latestShot.shotIndex).padStart(3, "0")}`
@@ -1187,7 +1407,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
                 />
               </div>
 
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#75b8ff] border border-[#2f2f2f] font-medium hidden md:inline-block">
+              <span className="px-2 py-1 rounded bg-[#121212]/88 text-[10.5px] text-[#75b8ff] border border-[#2f2f2f] font-medium hidden xl:inline-block">
                 {liveGradeEnabled
                   ? previewLut?.gradeTitle ?? "Live LUT"
                   : "Clean EVF"}

@@ -9,12 +9,10 @@ use crate::color_engine::reference_match::{
 use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
-use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbaImage};
+use crate::print_manager::{flatten_rgba8_to_opaque_white_rgb8, save_rgb8_jpeg_with_srgb_icc};
+use image::{ImageBuffer, ImageFormat, Rgb, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufWriter;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -541,21 +539,17 @@ fn write_composited_rgba_image(
 ) -> Result<(), String> {
     match fmt {
         BatchExportFormat::Jpeg | BatchExportFormat::KeepOriginal => {
-            let rgb8 = DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
-            let file = File::create(dst_path)
-                .map_err(|e| format!("Failed creating '{}': {e}", dst_path.display()))?;
-            let writer = BufWriter::new(file);
-            let mut enc = JpegEncoder::new_with_quality(writer, jpeg_quality);
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding JPEG '{}': {e}", dst_path.display()))
+            let rgb8 = flatten_rgba8_to_opaque_white_rgb8(rgba);
+            save_rgb8_jpeg_with_srgb_icc(&rgb8, dst_path, jpeg_quality)
         }
         BatchExportFormat::Png => rgba
             .save_with_format(dst_path, ImageFormat::Png)
             .map_err(|e| format!("Failed encoding PNG '{}': {e}", dst_path.display())),
         BatchExportFormat::Tiff16 => {
-            let (w, h) = rgba.dimensions();
+            let flat = flatten_rgba8_to_opaque_white_rgb8(rgba);
+            let (w, h) = flat.dimensions();
             let mut buf16 = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in rgba.pixels() {
+            for px in flat.pixels() {
                 buf16.push((px[0] as u16) * 257);
                 buf16.push((px[1] as u16) * 257);
                 buf16.push((px[2] as u16) * 257);
@@ -578,12 +572,7 @@ fn write_graded_image(
     match fmt {
         BatchExportFormat::Jpeg | BatchExportFormat::KeepOriginal => {
             let rgb8 = img.to_rgb8_image();
-            let file = File::create(dst_path)
-                .map_err(|e| format!("Failed creating '{}': {e}", dst_path.display()))?;
-            let writer = BufWriter::new(file);
-            let mut enc = JpegEncoder::new_with_quality(writer, jpeg_quality);
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding JPEG '{}': {e}", dst_path.display()))
+            save_rgb8_jpeg_with_srgb_icc(&rgb8, dst_path, jpeg_quality)
         }
         BatchExportFormat::Png => {
             let rgb8 = img.to_rgb8_image();
@@ -603,6 +592,7 @@ fn write_graded_image(
 mod tests {
     use super::*;
     use image::{DynamicImage, Rgb, RgbImage};
+    use std::fs::File;
     use std::io::Write;
 
     #[test]

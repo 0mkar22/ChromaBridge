@@ -13,6 +13,7 @@ use crate::color_engine::adaptive::{
     AdaptiveStyle, AiVisionRefinement,
 };
 use crate::color_engine::analyzer::{analyze_image, ImageDiagnostics, PaletteSwatch};
+use crate::color_engine::live_smoother::{classify_scene_lighting, describe_exposure_status};
 use crate::color_engine::lut::Lut3D;
 use crate::color_engine::raw_decoder::{extract_fast_preview_rgb8, is_raw_path};
 use crate::color_engine::reference_match::{
@@ -30,7 +31,13 @@ use crate::photoshop_bridge::{
     apply_grade_to_photoshop, detect_photoshop, export_active_canvas_proxy, ApplyResult,
     ExportedProxyInfo, FallbackNativeParams, PhotoshopStatus,
 };
-use crate::print_manager::{list_system_printers, print_image_file, PrintJobConfig, PrinterInfo};
+use crate::print_manager::{
+    compute_cover_crop_rect, flatten_rgba8_to_opaque_white_rgb8, list_system_printers,
+    open_printer_driver_properties_dialog, prepare_clean_print_ready_file, print_ready_spool_file,
+    resolve_print_is_landscape, save_rgb8_jpeg_with_srgb_icc, PaperSizePreset,
+    PrintExecutionReport, PrintFitMode, PrintJobConfig, PrintOrientation, PrinterInfo,
+    LAST_PRINT_READY_FILENAME,
+};
 use crate::state::{
     luts_output_dir, saved_looks_dir, temp_print_dir, AppSettings, AppState, CachedReference,
     CachedTargetImage, SavedLookMeta, SavedLookRecord,
@@ -159,6 +166,9 @@ fn store_loaded_target(
     // Reset previous image's AI refinement on new image load
     if let Ok(mut ai_guard) = state.ai_refinement.lock() {
         *ai_guard = None;
+    }
+    if let Ok(mut sm_guard) = state.live_smoother.lock() {
+        sm_guard.reset();
     }
 
     let proposals = build_adaptive_proposals(&diagnostics, None);
@@ -964,13 +974,8 @@ pub async fn export_standalone_graded_image(
                     .save_with_format(&out, image::ImageFormat::Png)
                     .map_err(|e| format!("Failed saving PNG: {e}"))?,
                 _ => {
-                    let rgb8 = DynamicImage::ImageRgba8(rgba).to_rgb8();
-                    let f = std::fs::File::create(&out)
-                        .map_err(|e| format!("Failed creating output file: {e}"))?;
-                    let writer = std::io::BufWriter::new(f);
-                    let mut enc = JpegEncoder::new_with_quality(writer, 95);
-                    enc.encode_image(&rgb8)
-                        .map_err(|e| format!("Failed encoding JPEG: {e}"))?;
+                    let rgb8 = flatten_rgba8_to_opaque_white_rgb8(&rgba);
+                    save_rgb8_jpeg_with_srgb_icc(&rgb8, &out, 95)?;
                 }
             }
             return Ok(out.to_string_lossy().to_string());
@@ -987,12 +992,7 @@ pub async fn export_standalone_graded_image(
                 .map_err(|e| format!("Failed saving 16-bit TIFF: {e}"))?,
             _ => {
                 let rgb8 = img.to_rgb8_image();
-                let f = std::fs::File::create(&out)
-                    .map_err(|e| format!("Failed creating output file: {e}"))?;
-                let writer = std::io::BufWriter::new(f);
-                let mut enc = JpegEncoder::new_with_quality(writer, 95);
-                enc.encode_image(&rgb8)
-                    .map_err(|e| format!("Failed encoding JPEG: {e}"))?;
+                save_rgb8_jpeg_with_srgb_icc(&rgb8, &out, 95)?;
             }
         }
         Ok(out.to_string_lossy().to_string())
@@ -1186,7 +1186,7 @@ pub async fn save_live_photo(
         if request.settings.auto_print {
             if let Some(print_cfg) = request.settings.print_config.as_ref() {
                 if !print_cfg.printer_name.trim().is_empty() {
-                    print_image_file(&saved_path, print_cfg)?;
+                    crate::print_manager::print_image_file(&saved_path, print_cfg)?;
                     printed = true;
                 }
             }
@@ -1309,54 +1309,26 @@ pub async fn list_printers() -> Result<Vec<PrinterInfo>, String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintImageRequest {
-    /// If `already_rendered_path` is provided (e.g. a saved Live Filmstrip output file), prints it directly!
+    /// Optional fallback pre-rendered file path (used ONLY if `source_path` and active canvas proxy are absent).
     pub already_rendered_path: Option<String>,
-    /// Otherwise renders `source_path` (or active cached proxy) with `grade` + `fine_tune` + `overlay`.
+    /// Ungraded original file path (RAW/JPEG/PNG or ungraded snapshot) to grade 1:1 with active screen settings.
     pub source_path: Option<String>,
     pub grade: GradeSpec,
     pub fine_tune: FineTuneParams,
     pub overlay: Option<OverlayConfig>,
     pub print_job: PrintJobConfig,
+    #[serde(default)]
+    pub rotation_deg: Option<u16>,
+    #[serde(default)]
+    pub shot_index: Option<usize>,
 }
 
-#[tauri::command]
-pub async fn print_image(
-    request: PrintImageRequest,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    // Persist chosen printer & paper size in settings
-    if let Ok(mut s_guard) = state.settings.lock() {
-        s_guard.last_printer_name = request.print_job.printer_name.clone();
-        if let Ok(paper_json) = serde_json::to_value(request.print_job.paper_size) {
-            if let Some(ps_str) = paper_json.as_str() {
-                s_guard.last_paper_size = ps_str.to_string();
-            }
-        }
-        if let Ok(app_dir) = app.path().app_data_dir() {
-            let _ = s_guard.save_to_dir(&app_dir);
-        }
-    }
-
-    // Fast path: already-saved composited photo on disk (e.g. Live Capture filmstrip quick-print)
-    if let Some(saved) = request
-        .already_rendered_path
-        .as_ref()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.exists())
-    {
-        let job_cfg = request.print_job.clone();
-        let printer_label = job_cfg.printer_name.clone();
-        tauri::async_runtime::spawn_blocking(move || print_image_file(&saved, &job_cfg))
-            .await
-            .map_err(|e| format!("Print join error: {e}"))??;
-        return Ok(format!("Sent to printer '{printer_label}'"));
-    }
-
-    // Render active photo at full resolution + 33^3 LUT + active Frame/Logo/QR to temp print spool
-    let (base_lut, _) = build_base_lut_for_active(33, &request.grade, &state)?;
-    let full_lut = base_lut.bake_with_fine_tune(&request.fine_tune, true);
-
+/// Renders the exact 1:1 WebGL2-parity ready-to-print `24bpp` sRGB JPEG (with embedded `sRGB IEC61966-2.1` ICC profile)
+/// to `<temp_print_dir>/cb_last_print_ready.jpg` and records it in `state.last_print_file`.
+async fn build_verified_print_ready_file(
+    request: &PrintImageRequest,
+    state: &State<'_, AppState>,
+) -> Result<PathBuf, String> {
     let (fallback_proxy, active_src_path, label_name) = {
         let guard = state
             .active_image
@@ -1372,61 +1344,505 @@ pub async fn print_image(
         )
     };
 
-    let resolved_src = request.source_path.or(active_src_path);
-    let job_cfg = request.print_job.clone();
-    let printer_label = job_cfg.printer_name.clone();
-    let ov_opt = request.overlay;
-    let ft_sharpness = request.fine_tune.sharpness;
-    let ft_intensity = request.fine_tune.intensity;
+    let req_src_clean = request
+        .source_path
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).exists());
+    let active_src_clean = active_src_path
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).exists());
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut img = if let Some(sp) = resolved_src
+    let resolved_src = req_src_clean.clone().or(active_src_clean.clone());
+    let matches_active_target = match (&req_src_clean, &active_src_clean) {
+        (Some(req_s), Some(act_s)) => req_s == act_s,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+
+    let spool_dir = temp_print_dir()?;
+    let ready_path = spool_dir.join(LAST_PRINT_READY_FILENAME);
+
+    // Fallback to `already_rendered_path` ONLY when neither an ungraded `source_path` nor an active canvas proxy exists
+    if resolved_src.is_none() && fallback_proxy.is_none() {
+        if let Some(saved) = request
+            .already_rendered_path
             .as_ref()
-            .map(|s| Path::new(s.trim()))
+            .map(|s| PathBuf::from(s.trim()))
             .filter(|p| p.exists())
         {
-            crate::color_engine::raw_decoder::decode_any_image_f32(sp)?
+            let job_cfg = request.print_job.clone();
+            let out_p = ready_path.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                prepare_clean_print_ready_file(&saved, &job_cfg, &out_p)
+            })
+            .await
+            .map_err(|e| format!("Print spool task error: {e}"))??;
+            if let Ok(mut lp) = state.last_print_file.lock() {
+                *lp = Some(ready_path.clone());
+            }
+            return Ok(ready_path);
+        }
+    }
+
+    let prebuilt_active_lut = if matches_active_target {
+        Some(build_base_lut_for_active(33, &request.grade, state)?.0)
+    } else {
+        None
+    };
+    let ai_ref = state.ai_refinement.lock().ok().and_then(|g| g.clone());
+    let active_ref_stats = state
+        .active_reference
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.stats)));
+
+    let grade_clone = request.grade.clone();
+    let fine_tune = request.fine_tune.clone();
+    let ov_opt = request.overlay.clone();
+    let fit_mode = request.print_job.fit_mode;
+    let paper_size: PaperSizePreset = request.print_job.paper_size;
+    let orientation: PrintOrientation = request.print_job.orientation;
+    let rotation_deg = request.rotation_deg.unwrap_or(0) % 360;
+    let shot_idx = request.shot_index.unwrap_or(1).max(1);
+    let out_ready = ready_path.clone();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let (mut img, has_exif_rot) = if let Some(sp_str) = resolved_src.as_ref() {
+            let sp = Path::new(sp_str);
+            let exif_rot = crate::tether::orientation::file_has_non_zero_exif_orientation(sp);
+            (
+                crate::color_engine::raw_decoder::decode_any_image_f32(sp)?,
+                exif_rot,
+            )
         } else {
-            fallback_proxy
-                .ok_or_else(|| "Load or grab an image first before printing.".to_string())?
+            (
+                fallback_proxy
+                    .ok_or_else(|| "Load or grab an image first before printing.".to_string())?,
+                false,
+            )
         };
 
-        full_lut.apply_in_place_f32(&mut img);
-        apply_luminance_unsharp_mask_f32(&mut img, ft_sharpness, ft_intensity);
-
-        let spool_dir = temp_print_dir()?;
-        let temp_file = spool_dir.join(format!("cb_spool_{}.jpg", Uuid::new_v4()));
-
-        if let Some(ov_cfg) = ov_opt.filter(|c| c.has_any_active_layer()) {
-            let cache = PreparedOverlayCache::prepare(ov_cfg)?;
-            let (rgba, _) = composite_overlays_post_lut(&img, &cache, &label_name, 1)?;
-            let rgb8 = DynamicImage::ImageRgba8(rgba).to_rgb8();
-            let f = std::fs::File::create(&temp_file)
-                .map_err(|e| format!("Failed creating print spool file: {e}"))?;
-            let writer = std::io::BufWriter::new(f);
-            let mut enc = JpegEncoder::new_with_quality(writer, 98);
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding print spool JPEG: {e}"))?;
-        } else {
-            let rgb8 = img.to_rgb8_image();
-            let f = std::fs::File::create(&temp_file)
-                .map_err(|e| format!("Failed creating print spool file: {e}"))?;
-            let writer = std::io::BufWriter::new(f);
-            let mut enc = JpegEncoder::new_with_quality(writer, 98);
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding print spool JPEG: {e}"))?;
+        if !has_exif_rot && rotation_deg != 0 {
+            img = img.rotate_cw(rotation_deg);
         }
 
-        let print_res = print_image_file(&temp_file, &job_cfg);
-        let _ = std::fs::remove_file(&temp_file);
-        print_res?;
-        Ok(format!("Sent to printer '{printer_label}'"))
+        let base_lut = match prebuilt_active_lut {
+            Some(lut) => lut,
+            None => match &grade_clone {
+                GradeSpec::Adaptive {
+                    style,
+                    skin_protection,
+                } => {
+                    let diag = analyze_image(&img);
+                    generate_adaptive_base_lut(
+                        33,
+                        *style,
+                        *skin_protection,
+                        &diag,
+                        ai_ref.as_ref(),
+                    )
+                }
+                GradeSpec::Reference {
+                    color_match,
+                    tone_match,
+                    skin_protection,
+                } => {
+                    if let Some(r_stats) = active_ref_stats.as_ref() {
+                        let t_stats = compute_reference_stats(&img);
+                        generate_reference_match_base_lut(
+                            33,
+                            &t_stats,
+                            r_stats,
+                            *color_match,
+                            *tone_match,
+                            *skin_protection,
+                        )
+                    } else {
+                        Lut3D::identity(33)
+                    }
+                }
+            },
+        };
+
+        // 1:1 WebGL2 shader execution order:
+        // (1) 33^3 Base LUT trilinear sample + per-pixel `apply_fine_tune_rgb`
+        // (2) Post-LUT spatial Luminance Unsharp Mask
+        // (3) Aspect-preserving center-crop ("cover") for Fill / Borderless before Frame/Logo/QR
+        // (4) Post-LUT PNG Frame -> Logo -> Crisp Integer QR -> Opaque White 24bpp sRGB + sRGB ICC Profile
+        base_lut.apply_with_fine_tune_in_place_f32(&mut img, &fine_tune);
+        apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
+
+        if fit_mode == PrintFitMode::FillBorderless {
+            let (cx, cy, cw, ch) =
+                compute_cover_crop_rect(img.width, img.height, paper_size, orientation);
+            img = img.crop_rect(cx, cy, cw, ch);
+        }
+
+        let resolved_label = resolved_src
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .unwrap_or(&label_name);
+
+        let rgb8 = if let Some(ov_cfg) = ov_opt.filter(|c| c.has_any_active_layer()) {
+            let cache = PreparedOverlayCache::prepare(ov_cfg)?;
+            let (rgba, _) = composite_overlays_post_lut(&img, &cache, resolved_label, shot_idx)?;
+            flatten_rgba8_to_opaque_white_rgb8(&rgba)
+        } else {
+            img.to_rgb8_image()
+        };
+
+        save_rgb8_jpeg_with_srgb_icc(&rgb8, &out_ready, 98)
     })
     .await
-    .map_err(|e| format!("Print task join error: {e}"))?
+    .map_err(|e| format!("Print render task join error: {e}"))??;
+
+    if let Ok(mut lp) = state.last_print_file.lock() {
+        *lp = Some(ready_path.clone());
+    }
+    Ok(ready_path)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintPreviewPayload {
+    pub file_path: String,
+    pub preview_data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub paper_size: PaperSizePreset,
+    pub paper_width_inches: f32,
+    pub paper_height_inches: f32,
+    pub effective_dpi: u32,
+    pub orientation: String,
+    pub fit_mode: PrintFitMode,
+    pub borderless_requested: bool,
+    pub icc_profile: String,
+}
+
+fn build_print_preview_payload_from_ready_file(
+    ready_path: &Path,
+    job: &PrintJobConfig,
+) -> Result<PrintPreviewPayload, String> {
+    let dyn_img = image::open(ready_path).map_err(|e| {
+        format!(
+            "Failed reading rendered print preview file '{}': {e}",
+            ready_path.display()
+        )
+    })?;
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+
+    let preview_f32 = RgbF32Image::from_dynamic_image(&dyn_img).downsample_max_edge(1400);
+    let (_, preview_data_url) = encode_rgb8_jpeg_data_url(&preview_f32.to_rgb8_image(), 92)?;
+
+    let is_landscape = resolve_print_is_landscape(w, h, job.orientation);
+    let (short_in, long_in) = job.paper_size.dimensions_inches_f32();
+    let (paper_width_inches, paper_height_inches) = if is_landscape {
+        (long_in, short_in)
+    } else {
+        (short_in, long_in)
+    };
+
+    let dpi_x = (w as f32) / paper_width_inches.max(0.1);
+    let dpi_y = (h as f32) / paper_height_inches.max(0.1);
+    let effective_dpi = if job.fit_mode == PrintFitMode::FillBorderless {
+        dpi_x.min(dpi_y)
+    } else {
+        dpi_x.max(dpi_y)
+    }
+    .round()
+    .max(1.0) as u32;
+
+    Ok(PrintPreviewPayload {
+        file_path: ready_path.to_string_lossy().to_string(),
+        preview_data_url,
+        width: w,
+        height: h,
+        paper_size: job.paper_size,
+        paper_width_inches,
+        paper_height_inches,
+        effective_dpi,
+        orientation: if is_landscape {
+            "landscape".to_string()
+        } else {
+            "portrait".to_string()
+        },
+        fit_mode: job.fit_mode,
+        borderless_requested: job.fit_mode == PrintFitMode::FillBorderless,
+        icc_profile: "sRGB IEC61966-2.1".to_string(),
+    })
+}
+
+fn persist_printer_selection_settings(job: &PrintJobConfig, app: &AppHandle, state: &AppState) {
+    if let Ok(mut s_guard) = state.settings.lock() {
+        let trimmed_printer = job.printer_name.trim().to_string();
+        if !trimmed_printer.is_empty() {
+            s_guard.last_printer_name = trimmed_printer;
+        }
+        if let Ok(paper_json) = serde_json::to_value(job.paper_size) {
+            if let Some(ps_str) = paper_json.as_str() {
+                s_guard.last_paper_size = ps_str.to_string();
+            }
+        }
+        if let Ok(app_dir) = app.path().app_data_dir() {
+            let _ = s_guard.save_to_dir(&app_dir);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn print_image(
+    request: PrintImageRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrintExecutionReport, String> {
+    persist_printer_selection_settings(&request.print_job, &app, &state);
+
+    let ready_path = build_verified_print_ready_file(&request, &state).await?;
+    let job_cfg = request.print_job.clone();
+
+    tauri::async_runtime::spawn_blocking(move || print_ready_spool_file(&ready_path, &job_cfg))
+        .await
+        .map_err(|e| format!("Print task join error: {e}"))?
+}
+
+/// Renders the exact print-ready 24-bit sRGB file (without launching any external photo viewer)
+/// and returns structured metadata for the in-app `PrintPreviewModal`.
+#[tauri::command]
+pub async fn generate_print_preview(
+    request: PrintImageRequest,
+    state: State<'_, AppState>,
+) -> Result<PrintPreviewPayload, String> {
+    let ready_path = build_verified_print_ready_file(&request, &state).await?;
+    let job_cfg = request.print_job.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_print_preview_payload_from_ready_file(&ready_path, &job_cfg)
+    })
+    .await
+    .map_err(|e| format!("Print preview join error: {e}"))?
+}
+
+/// Loads the most recently generated print-ready file (`cb_last_print_ready.jpg`) into the in-app `PrintPreviewModal`.
+#[tauri::command]
+pub async fn get_last_print_preview(
+    print_job: PrintJobConfig,
+    state: State<'_, AppState>,
+) -> Result<PrintPreviewPayload, String> {
+    let recorded = state
+        .last_print_file
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|p| p.exists());
+
+    let resolved = match recorded {
+        Some(p) => p,
+        None => {
+            let candidate = temp_print_dir()?.join(LAST_PRINT_READY_FILENAME);
+            if candidate.exists() {
+                candidate
+            } else {
+                return Err(
+                    "No print file has been generated yet in this session. Click 'Preview Print File' first."
+                        .to_string(),
+                );
+            }
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        build_print_preview_payload_from_ready_file(&resolved, &print_job)
+    })
+    .await
+    .map_err(|e| format!("Last print preview join error: {e}"))?
+}
+
+/// Dispatches an already-previewed print file directly to the printer without re-rendering.
+#[tauri::command]
+pub async fn print_existing_preview_file(
+    file_path: String,
+    print_job: PrintJobConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrintExecutionReport, String> {
+    persist_printer_selection_settings(&print_job, &app, &state);
+    let ready_path = PathBuf::from(file_path.trim());
+    tauri::async_runtime::spawn_blocking(move || print_ready_spool_file(&ready_path, &print_job))
+        .await
+        .map_err(|e| format!("Direct preview print join error: {e}"))?
+}
+
+/// Launches the selected printer's native Windows Printing Preferences / macOS Printers settings dialog.
+#[tauri::command]
+pub async fn open_printer_driver_properties(printer_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_printer_driver_properties_dialog(&printer_name)
+    })
+    .await
+    .map_err(|e| format!("Driver properties join error: {e}"))?
 }
 
 // --- Direct Camera Detection & Live Feed Snapshot Pipeline ---
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSceneAnalysisPayload {
+    pub diagnostics: ImageDiagnostics,
+    pub proposals: Vec<AdaptiveProposal>,
+    pub preview_lut: PreviewLutPayload,
+    pub scene_lighting: String,
+    pub exposure_status: String,
+}
+
+/// Fast single-roundtrip continuous Live Cam lighting analyzer (`~256px` probe frame)
+/// with deadband + EMA temporal LUT/diagnostic smoothing so real-time grading never flickers.
+#[tauri::command]
+pub async fn analyze_live_frame(
+    bytes_base64: String,
+    grade: GradeSpec,
+    reset_smoothing: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<LiveSceneAnalysisPayload, String> {
+    let clean_b64 = bytes_base64
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(bytes_base64.as_str())
+        .trim()
+        .to_string();
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&clean_b64)
+        .map_err(|e| format!("Invalid live frame probe base64: {e}"))?;
+
+    let ai_ref = state.ai_refinement.lock().ok().and_then(|g| g.clone());
+    let active_ref = state.active_reference.lock().ok().and_then(|g| g.clone());
+    let ai_ref_for_proposals = ai_ref.clone();
+
+    let (probe_f32, orig_w, orig_h, raw_diag, target_stats, raw_lut, grade_title, grade_key) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let dyn_img = image::load_from_memory(&raw_bytes)
+                .map_err(|e| format!("Failed decoding live probe frame: {e}"))?;
+            let ow = dyn_img.width();
+            let oh = dyn_img.height();
+            let probe = RgbF32Image::from_dynamic_image(&dyn_img).downsample_max_edge(256);
+            let diag = analyze_image(&probe);
+            let t_stats = compute_reference_stats(&probe);
+
+            let (lut, title, key) = match &grade {
+                GradeSpec::Adaptive {
+                    style,
+                    skin_protection,
+                } => {
+                    let l = generate_adaptive_base_lut(
+                        17,
+                        *style,
+                        *skin_protection,
+                        &diag,
+                        ai_ref.as_ref(),
+                    );
+                    (
+                        l,
+                        style.display_name().to_string(),
+                        format!("adaptive:{:?}:{:.0}", style, skin_protection),
+                    )
+                }
+                GradeSpec::Reference {
+                    color_match,
+                    tone_match,
+                    skin_protection,
+                } => {
+                    if let Some(aref) = active_ref.as_ref() {
+                        let l = generate_reference_match_base_lut(
+                            17,
+                            &t_stats,
+                            &aref.stats,
+                            *color_match,
+                            *tone_match,
+                            *skin_protection,
+                        );
+                        (
+                            l,
+                            format!("Ref - {}", aref.name),
+                            format!(
+                                "ref:{}:{:.0}:{:.0}:{:.0}",
+                                aref.name, color_match, tone_match, skin_protection
+                            ),
+                        )
+                    } else {
+                        (
+                            Lut3D::identity(17),
+                            "Reference Match".to_string(),
+                            "ref:none".to_string(),
+                        )
+                    }
+                }
+            };
+
+            Ok((probe, ow, oh, diag, t_stats, lut, title, key))
+        })
+        .await
+        .map_err(|e| format!("Live frame analysis join error: {e}"))??;
+
+    let (smoothed_diag, smoothed_lut) = {
+        let mut sm = state
+            .live_smoother
+            .lock()
+            .map_err(|_| "Live smoother lock poisoned".to_string())?;
+        sm.update(
+            raw_diag,
+            raw_lut,
+            &grade_key,
+            reset_smoothing.unwrap_or(false),
+        )
+    };
+
+    let proposals = build_adaptive_proposals(&smoothed_diag, ai_ref_for_proposals.as_ref());
+    let scene_lighting = classify_scene_lighting(&smoothed_diag);
+    let exposure_status = describe_exposure_status(&smoothed_diag);
+
+    // Keep active_image diagnostics synced while streaming live video (without overwriting an inspected disk/PS file)
+    if let Ok(mut guard) = state.active_image.lock() {
+        match guard.as_mut() {
+            Some(existing) if existing.source_path.is_none() && !existing.source_is_ps => {
+                existing.diagnostics = smoothed_diag.clone();
+                existing.target_stats = target_stats;
+                existing.proxy_f32 = probe_f32;
+                existing.orig_width = orig_w;
+                existing.orig_height = orig_h;
+            }
+            None => {
+                *guard = Some(CachedTargetImage {
+                    source_label: "Live Camera Scene".to_string(),
+                    source_path: None,
+                    source_is_ps: false,
+                    source_is_raw: false,
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    proxy_f32: probe_f32,
+                    proxy_jpeg_bytes: Vec::new(),
+                    proxy_data_url: String::new(),
+                    diagnostics: smoothed_diag.clone(),
+                    target_stats,
+                    ps_doc_info: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(LiveSceneAnalysisPayload {
+        diagnostics: smoothed_diag,
+        proposals,
+        preview_lut: PreviewLutPayload {
+            size: smoothed_lut.size,
+            data: smoothed_lut.to_flat_f32(),
+            grade_title,
+        },
+        scene_lighting,
+        exposure_status,
+    })
+}
 
 #[tauri::command]
 pub async fn detect_frame_auto_rotation(bytes_base64: String) -> Result<Option<u16>, String> {
@@ -1625,8 +2041,8 @@ pub async fn process_camera_snapshot(
             let mut p_err = None;
             if let Some(p_cfg) = effective_print_cfg {
                 if !p_cfg.printer_name.trim().is_empty() {
-                    match print_image_file(&rendered_path, p_cfg) {
-                        Ok(()) => did_print = true,
+                    match crate::print_manager::print_image_file(&rendered_path, p_cfg) {
+                        Ok(_) => did_print = true,
                         Err(e) => p_err = Some(e),
                     }
                 }

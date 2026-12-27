@@ -23,14 +23,17 @@ import type {
   LiveCaptureDynamicSettings,
   LiveCaptureStartRequest,
   LiveCaptureStatus,
+  LiveSceneAnalysisPayload,
   LoadedImagePayload,
   OverlayAssetPreview,
   OverlayConfig,
   OverlayPresetMeta,
   PhotoshopStatus,
   PreviewLutPayload,
+  PrintExecutionReport,
   PrinterInfo,
   PrintJobConfig,
+  PrintPreviewPayload,
   QrEcLevel,
   QrPreviewPayload,
   ReferenceAnalysisPayload,
@@ -274,6 +277,17 @@ export const chromaApi = {
 
   listPrinters: () => invoke<PrinterInfo[]>("list_printers"),
 
+  analyzeLiveFrame: (
+    bytesBase64: string,
+    grade: GradeSpec,
+    resetSmoothing = false
+  ) =>
+    invoke<LiveSceneAnalysisPayload>("analyze_live_frame", {
+      bytesBase64,
+      grade,
+      resetSmoothing,
+    }),
+
   detectFrameAutoRotation: (bytesBase64: string) =>
     invoke<number | null>("detect_frame_auto_rotation", { bytesBase64 }),
 
@@ -341,8 +355,10 @@ export const chromaApi = {
     fineTune: FineTuneParams;
     overlay?: OverlayConfig | null;
     printJob: PrintJobConfig;
+    rotationDeg?: number;
+    shotIndex?: number;
   }) =>
-    invoke<string>("print_image", {
+    invoke<PrintExecutionReport>("print_image", {
       request: {
         alreadyRenderedPath: params.alreadyRenderedPath ?? null,
         sourcePath: params.sourcePath ?? null,
@@ -350,8 +366,45 @@ export const chromaApi = {
         fineTune: params.fineTune,
         overlay: params.overlay ?? null,
         printJob: params.printJob,
+        rotationDeg: params.rotationDeg ?? 0,
+        shotIndex: params.shotIndex ?? 1,
       },
     }),
+
+  generatePrintPreview: (params: {
+    alreadyRenderedPath?: string | null;
+    sourcePath?: string | null;
+    grade: GradeSpec;
+    fineTune: FineTuneParams;
+    overlay?: OverlayConfig | null;
+    printJob: PrintJobConfig;
+    rotationDeg?: number;
+    shotIndex?: number;
+  }) =>
+    invoke<PrintPreviewPayload>("generate_print_preview", {
+      request: {
+        alreadyRenderedPath: params.alreadyRenderedPath ?? null,
+        sourcePath: params.sourcePath ?? null,
+        grade: params.grade,
+        fineTune: params.fineTune,
+        overlay: params.overlay ?? null,
+        printJob: params.printJob,
+        rotationDeg: params.rotationDeg ?? 0,
+        shotIndex: params.shotIndex ?? 1,
+      },
+    }),
+
+  getLastPrintPreview: (printJob: PrintJobConfig) =>
+    invoke<PrintPreviewPayload>("get_last_print_preview", { printJob }),
+
+  printExistingPreviewFile: (filePath: string, printJob: PrintJobConfig) =>
+    invoke<PrintExecutionReport>("print_existing_preview_file", {
+      filePath,
+      printJob,
+    }),
+
+  openPrinterDriverProperties: (printerName: string) =>
+    invoke<void>("open_printer_driver_properties", { printerName }),
 
   // --- Shared Window & Dialog Helpers ---
 

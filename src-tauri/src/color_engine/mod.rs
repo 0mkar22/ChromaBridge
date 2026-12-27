@@ -1,5 +1,6 @@
 pub mod adaptive;
 pub mod analyzer;
+pub mod live_smoother;
 pub mod lut;
 pub mod raw_decoder;
 pub mod reference_match;
@@ -182,6 +183,25 @@ impl RgbF32Image {
             }
             _ => self.clone(),
         }
+    }
+
+    /// Crops a sub-rectangle `(crop_x, crop_y, crop_w, crop_h)` without resampling.
+    pub fn crop_rect(&self, crop_x: u32, crop_y: u32, crop_w: u32, crop_h: u32) -> Self {
+        let x0 = crop_x.min(self.width.saturating_sub(1));
+        let y0 = crop_y.min(self.height.saturating_sub(1));
+        let w = crop_w.clamp(1, self.width.saturating_sub(x0).max(1));
+        let h = crop_h.clamp(1, self.height.saturating_sub(y0).max(1));
+        if x0 == 0 && y0 == 0 && w == self.width && h == self.height {
+            return self.clone();
+        }
+        let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        let row_floats = (w as usize) * 3;
+        for row in 0..h {
+            let sy = (y0 + row) as usize;
+            let start = (sy * (self.width as usize) + (x0 as usize)) * 3;
+            out.extend_from_slice(&self.data[start..start + row_floats]);
+        }
+        Self::new(w, h, out)
     }
 }
 

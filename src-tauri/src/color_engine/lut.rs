@@ -157,6 +157,19 @@ impl Lut3D {
         }
     }
 
+    /// Evaluates base 3D LUT trilinear lookup followed by per-pixel `apply_fine_tune_rgb` in `f32`,
+    /// matching `evalGradedRgb` in `src/lib/webglLutRenderer.ts` 1:1 pixel-for-pixel.
+    pub fn apply_with_fine_tune_in_place_f32(&self, image: &mut RgbF32Image, ft: &FineTuneParams) {
+        for px in image.data.chunks_exact_mut(3) {
+            let orig = [px[0], px[1], px[2]];
+            let base = self.sample_trilinear(orig);
+            let graded = apply_fine_tune_rgb(base, orig, ft);
+            px[0] = sanitize_unit(graded[0], orig[0]);
+            px[1] = sanitize_unit(graded[1], orig[1]);
+            px[2] = sanitize_unit(graded[2], orig[2]);
+        }
+    }
+
     pub fn to_flat_f32(&self) -> Vec<f32> {
         let mut flat = Vec::with_capacity(self.data.len() * 3);
         for rgb in &self.data {

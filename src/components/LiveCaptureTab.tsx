@@ -1157,6 +1157,20 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
                   <option value="fill_borderless">Fill / Borderless</option>
                   <option value="fit">Fit Whole Image</option>
                 </select>
+                {autoPrintJob.printerName.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      chromaApi
+                        .openPrinterDriverProperties(autoPrintJob.printerName)
+                        .catch(() => {});
+                    }}
+                    className="col-span-2 flex items-center justify-center gap-1 py-1 px-2 rounded bg-[#1b2736] hover:bg-[#243447] border border-[#2f4c6e] text-[#b8dbff] text-[10px] font-medium cursor-pointer"
+                  >
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                    <span>Printer Driver Properties (Enable Borderless)</span>
+                  </button>
+                )}
               </div>
             )}
           </div>

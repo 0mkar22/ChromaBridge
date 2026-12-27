@@ -289,7 +289,7 @@ fn compute_acutance_and_noise(img: &RgbF32Image) -> (f32, f32) {
     (sharpness_score, noise_estimate)
 }
 
-fn describe_color_cast(ca: f32, cb: f32) -> String {
+pub(crate) fn describe_color_cast(ca: f32, cb: f32) -> String {
     let mag = (ca * ca + cb * cb).sqrt();
     if mag < 2.4 {
         return "Balanced Neutral".to_string();

@@ -291,6 +291,14 @@ export type PaperSizePreset =
 
 export type PrintFitMode = "fill_borderless" | "fit";
 export type PrintOrientation = "auto" | "portrait" | "landscape";
+export type PrintMediaType =
+  | "auto_photo"
+  | "driver_default"
+  | "photo_glossy"
+  | "photo_high_gloss"
+  | "photo_semi_gloss"
+  | "photo_matte"
+  | "plain";
 
 export interface PrintJobConfig {
   printerName: string;
@@ -298,6 +306,39 @@ export interface PrintJobConfig {
   fitMode: PrintFitMode;
   orientation: PrintOrientation;
   copies: number;
+  mediaType?: PrintMediaType;
+}
+
+export interface PrintExecutionReport {
+  printerName: string;
+  borderlessRequested: boolean;
+  borderlessApplied: boolean;
+  effectiveMediaSize: string | null;
+  effectiveMediaType: string | null;
+  warning: string | null;
+}
+
+export interface PrintPreviewPayload {
+  filePath: string;
+  previewDataUrl: string;
+  width: number;
+  height: number;
+  paperSize: PaperSizePreset;
+  paperWidthInches: number;
+  paperHeightInches: number;
+  effectiveDpi: number;
+  orientation: "portrait" | "landscape";
+  fitMode: PrintFitMode;
+  borderlessRequested: boolean;
+  iccProfile: string;
+}
+
+export interface LiveSceneAnalysisPayload {
+  diagnostics: ImageDiagnostics;
+  proposals: AdaptiveProposal[];
+  previewLut: PreviewLutPayload;
+  sceneLighting: string;
+  exposureStatus: string;
 }
 
 // --- Feature 1: Live Camera Auto-Import Types ---

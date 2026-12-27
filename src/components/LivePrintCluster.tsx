@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Aperture,
+  ExternalLink,
+  Eye,
+  History,
   Minus,
   Plus,
   Printer,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
 } from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import type {
@@ -13,17 +17,22 @@ import type {
   PrinterInfo,
   PrintFitMode,
   PrintJobConfig,
+  PrintMediaType,
 } from "../types/chroma";
 
 interface LivePrintClusterProps {
   printJob: PrintJobConfig;
   onChangePrintJob: (next: PrintJobConfig) => void;
+  size?: "lg" | "sm";
   busyPrinting: boolean;
   disabled?: boolean;
   buttonLabel?: string;
   buttonTitle: string;
   onPrint: (resolvedJob: PrintJobConfig) => void;
   onCaptureAndPrintNew?: (resolvedJob: PrintJobConfig) => void;
+  onPreviewPrintFile?: (resolvedJob: PrintJobConfig) => void;
+  onOpenLastPrintPreview?: (resolvedJob: PrintJobConfig) => void;
+  onStatusToast?: (msg: string, isError?: boolean) => void;
 }
 
 const PAPER_SHORT_LABELS: Record<PaperSizePreset, string> = {
@@ -38,12 +47,16 @@ const PAPER_SHORT_LABELS: Record<PaperSizePreset, string> = {
 export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
   printJob,
   onChangePrintJob,
+  size = "lg",
   busyPrinting,
   disabled = false,
   buttonLabel = "Print",
   buttonTitle,
   onPrint,
   onCaptureAndPrintNew,
+  onPreviewPrintFile,
+  onOpenLastPrintPreview,
+  onStatusToast,
 }) => {
   const clusterRef = useRef<HTMLDivElement | null>(null);
   const [popoverOpen, setPopoverOpen] = useState<boolean>(false);
@@ -65,11 +78,14 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
           list.find((p) => p.isDefault) ??
           list[0];
         if (matched && matched.name !== cur.printerName) {
-          onChangePrintJob({ ...cur, printerName: matched.name });
+          onChangePrintJob({
+            ...cur,
+            printerName: matched.name,
+          });
         }
       }
     } catch {
-      // Non-fatal; error reported if user clicks Print without an installed printer
+      // Non-fatal
     } finally {
       setLoadingPrinters(false);
     }
@@ -104,9 +120,10 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
   const hasPrinter = Boolean(printJob.printerName.trim());
   const isOffline = Boolean(activePrinterObj?.isOffline);
 
+  const maxPrinterChars = size === "lg" ? 16 : 14;
   const shortPrinterLabel = hasPrinter
-    ? printJob.printerName.length > 14
-      ? `${printJob.printerName.slice(0, 13)}…`
+    ? printJob.printerName.length > maxPrinterChars
+      ? `${printJob.printerName.slice(0, maxPrinterChars - 1)}…`
       : printJob.printerName
     : "Select Printer";
 
@@ -119,22 +136,49 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
     onPrint(printJob);
   };
 
+  const handleOpenDriverProperties = async () => {
+    if (!hasPrinter) return;
+    try {
+      await chromaApi.openPrinterDriverProperties(printJob.printerName);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const isLarge = size === "lg";
+
   return (
     <div ref={clusterRef} className="relative flex items-center">
-      <div className="flex items-stretch rounded-full bg-[#181818]/95 border border-[#3e3e3e] shadow-[0_6px_18px_rgba(0,0,0,0.55)] overflow-hidden">
+      <div
+        className={`flex items-stretch rounded-full bg-[#181818]/96 border border-[#454545] shadow-[0_8px_24px_rgba(0,0,0,0.62)] overflow-hidden ${
+          isLarge ? "min-h-[48px] sm:min-h-[50px]" : ""
+        }`}
+      >
         <button
           type="button"
           disabled={disabled || busyPrinting}
           onClick={handlePrimaryPrint}
           title={buttonTitle}
-          className="flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer transition-colors"
+          className={`flex items-center bg-[#2680eb] hover:bg-[#3892ff] active:bg-[#1e6fd1] disabled:opacity-50 text-white font-semibold cursor-pointer transition-colors ${
+            isLarge
+              ? "gap-2 pl-5 pr-4 py-3 text-[15px] leading-none"
+              : "gap-1.5 pl-3 pr-2.5 py-1.5 text-[11.5px]"
+          }`}
         >
           {busyPrinting ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <RefreshCw
+              className={`${
+                isLarge ? "w-[19px] h-[19px]" : "w-3.5 h-3.5"
+              } animate-spin shrink-0`}
+            />
           ) : (
-            <Printer className="w-3.5 h-3.5 shrink-0" />
+            <Printer
+              className={`${
+                isLarge ? "w-[19px] h-[19px]" : "w-3.5 h-3.5"
+              } shrink-0`}
+            />
           )}
-          <span className="whitespace-nowrap">
+          <span className="whitespace-nowrap tabular-nums">
             {busyPrinting ? "Printing..." : buttonLabel}
           </span>
         </button>
@@ -154,36 +198,50 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
             hasPrinter ? printJob.printerName : "None"
           } (${PAPER_SHORT_LABELS[printJob.paperSize]} · ${
             printJob.copies
-          }x) — click to configure`}
-          className={`flex items-center gap-1 px-2.5 py-1 text-[10.5px] border-l border-[#3a3a3a] cursor-pointer transition-colors ${
+          }x) — click for paper, borderless & in-app print preview`}
+          className={`flex items-center border-l border-[#3c3c3c] cursor-pointer transition-colors ${
+            isLarge
+              ? "gap-2 px-4 py-3 text-[13px] leading-none"
+              : "gap-1 px-2.5 py-1 text-[10.5px]"
+          } ${
             popoverOpen
               ? "bg-[#2e2e2e] text-white"
-              : "bg-[#1b1b1b] hover:bg-[#272727] text-[#dcdcdc]"
+              : "bg-[#1b1b1b] hover:bg-[#272727] text-[#e2e2e2]"
           }`}
         >
           <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+            className={`${
+              isLarge ? "w-2 h-2" : "w-1.5 h-1.5"
+            } rounded-full shrink-0 ${
               !hasPrinter || isOffline ? "bg-[#e68619]" : "bg-[#2d9d78]"
             }`}
           />
-          <span className="max-w-[96px] truncate font-medium">
+          <span
+            className={`${
+              isLarge ? "max-w-[132px]" : "max-w-[96px]"
+            } truncate font-medium`}
+          >
             {shortPrinterLabel}
           </span>
-          <span className="text-[#a2a2a2] tabular-nums hidden sm:inline">
+          <span className="text-[#b0b0b0] tabular-nums hidden sm:inline">
             · {PAPER_SHORT_LABELS[printJob.paperSize]}
             {printJob.copies > 1 ? ` ×${printJob.copies}` : ""}
           </span>
-          <Settings2 className="w-3 h-3 text-[#b8b8b8] shrink-0 ml-0.5" />
+          <Settings2
+            className={`${
+              isLarge ? "w-4 h-4" : "w-3 h-3"
+            } text-[#c0c0c0] shrink-0 ml-0.5`}
+          />
         </button>
       </div>
 
       {popoverOpen && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute bottom-full right-0 mb-2 w-[268px] rounded-md bg-[#222222] border border-[#424242] shadow-[0_12px_32px_rgba(0,0,0,0.75)] p-2.5 space-y-2 text-[11px] text-[#ebebeb] z-40"
+          className="absolute bottom-full right-0 mb-2.5 w-[312px] max-w-[92vw] max-h-[82vh] overflow-y-auto rounded-md bg-[#222222] border border-[#444444] shadow-[0_14px_36px_rgba(0,0,0,0.8)] p-2.5 space-y-2 text-[11px] text-[#ebebeb] z-40"
         >
           <div className="flex items-center justify-between border-b border-[#333333] pb-1.5">
-            <span className="font-semibold text-[11px] text-[#f0f0f0]">
+            <span className="font-semibold text-[11.5px] text-[#f0f0f0]">
               Quick Print Settings
             </span>
             <button
@@ -200,7 +258,7 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
             </button>
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <span className="text-[10px] text-[#bcbcbc] block">Printer</span>
             {printers.length > 0 ? (
               <select
@@ -228,6 +286,18 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
                   : "No printers detected on OS."}
               </div>
             )}
+
+            <button
+              type="button"
+              disabled={!hasPrinter}
+              onClick={() => void handleOpenDriverProperties()}
+              title="Open native OS Printing Preferences to inspect Photo Paper Type & Borderless options"
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#1c2836] hover:bg-[#243547] disabled:opacity-45 border border-[#2f4c6e] text-[#b8dbff] font-medium text-[10.5px] cursor-pointer transition-colors"
+            >
+              <SlidersHorizontal className="w-3 h-3 shrink-0" />
+              <span>Printer Driver Properties</span>
+              <ExternalLink className="w-2.5 h-2.5 opacity-80 shrink-0" />
+            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">
@@ -250,7 +320,7 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
                 <option value="6x8">6×8 in</option>
                 <option value="a4">A4</option>
                 <option value="letter">Letter</option>
-                <option value="printer_default">Default</option>
+                <option value="printer_default">Printer Default</option>
               </select>
             </div>
 
@@ -270,6 +340,32 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
                 <option value="fit">Fit Full Image</option>
               </select>
             </div>
+          </div>
+
+          <div className="space-y-0.5">
+            <span className="text-[10px] text-[#bcbcbc] block">
+              Paper / Media Type
+            </span>
+            <select
+              value={printJob.mediaType ?? "auto_photo"}
+              onChange={(e) =>
+                onChangePrintJob({
+                  ...printJob,
+                  mediaType: e.target.value as PrintMediaType,
+                })
+              }
+              className="w-full px-2 py-1 rounded bg-[#161616] border border-[#3a3a3a] text-[#ebebeb] text-[10.5px]"
+            >
+              <option value="auto_photo">
+                Auto Photo Paper (Glossy LUT)
+              </option>
+              <option value="photo_glossy">Photo Paper Glossy</option>
+              <option value="photo_high_gloss">Ultra / High Gloss Photo</option>
+              <option value="photo_semi_gloss">Photo Paper Semi-Gloss</option>
+              <option value="photo_matte">Photo Paper Matte</option>
+              <option value="driver_default">Use Saved Driver Media</option>
+              <option value="plain">Plain Paper</option>
+            </select>
           </div>
 
           <div className="flex items-center justify-between pt-0.5">
@@ -303,6 +399,39 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
                 <Plus className="w-2.5 h-2.5" />
               </button>
             </div>
+          </div>
+
+          {/* In-App Print Sheet Preview Actions */}
+          <div className="flex items-center gap-1.5 pt-1.5 border-t border-[#323232]">
+            {onPreviewPrintFile && (
+              <button
+                type="button"
+                disabled={busyPrinting}
+                onClick={() => {
+                  setPopoverOpen(false);
+                  onPreviewPrintFile(printJob);
+                }}
+                title="Open in-app Print Sheet Preview with 3mm Bleed Guide and App-Display comparison"
+                className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2 rounded bg-[#263445] hover:bg-[#304258] border border-[#3d5a7d] text-[#d6eaff] text-[10.5px] font-semibold cursor-pointer"
+              >
+                <Eye className="w-3 h-3 text-[#8bc2ff] shrink-0" />
+                <span>Preview Print File</span>
+              </button>
+            )}
+            {onOpenLastPrintPreview && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPopoverOpen(false);
+                  onOpenLastPrintPreview(printJob);
+                }}
+                title="Inspect the most recently generated print file inside ChromaBridge"
+                className="flex items-center justify-center gap-1 py-1.5 px-2 rounded bg-[#282828] hover:bg-[#343434] border border-[#424242] text-[#dcdcdc] text-[10px] font-medium cursor-pointer"
+              >
+                <History className="w-3 h-3 text-[#b5b5b5] shrink-0" />
+                <span>Last File</span>
+              </button>
+            )}
           </div>
 
           {onCaptureAndPrintNew && hasPrinter && (

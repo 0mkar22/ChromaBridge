@@ -52,6 +52,9 @@ interface LutPreviewCanvasProps {
   busyQuickPrinting?: boolean;
   onChangeQuickPrintJob?: (next: PrintJobConfig) => void;
   onDirectPrintActiveLiveShot?: (job: PrintJobConfig) => void;
+  onPreviewPrintActiveLiveShot?: (job: PrintJobConfig) => void;
+  onOpenLastPrintPreview?: (job: PrintJobConfig) => void;
+  onStatusToast?: (msg: string, isError?: boolean) => void;
   onResizeStackedHeight: (nextHeight: number) => void;
   onToggleExpand: () => void;
   onBrowseImage: () => void;
@@ -131,6 +134,9 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   busyQuickPrinting = false,
   onChangeQuickPrintJob,
   onDirectPrintActiveLiveShot,
+  onPreviewPrintActiveLiveShot,
+  onOpenLastPrintPreview,
+  onStatusToast,
   onResizeStackedHeight,
   onToggleExpand,
   onBrowseImage,
@@ -844,9 +850,13 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 onDirectPrintActiveLiveShot && (
                   <div className="pointer-events-auto">
                     <LivePrintCluster
+                      size="sm"
                       printJob={quickPrintJob}
                       onChangePrintJob={onChangeQuickPrintJob}
                       busyPrinting={busyQuickPrinting}
+                      onPreviewPrintFile={onPreviewPrintActiveLiveShot}
+                      onOpenLastPrintPreview={onOpenLastPrintPreview}
+                      onStatusToast={onStatusToast}
                       buttonLabel={
                         activeLiveShotIndex
                           ? `Print #${String(activeLiveShotIndex).padStart(

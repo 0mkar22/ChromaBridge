@@ -8,16 +8,17 @@ use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::commands::{encode_rgb8_jpeg_data_url, GradeSpec, LoadedImagePayload};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
-use crate::print_manager::{print_image_file, PrintJobConfig};
+use crate::print_manager::{
+    flatten_rgba8_to_opaque_white_rgb8, print_image_file, save_rgb8_jpeg_with_srgb_icc,
+    PrintJobConfig,
+};
 use crate::state::{AppState, CachedTargetImage};
-use image::codecs::jpeg::JpegEncoder;
 use image::{ImageFormat, RgbaImage};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -277,13 +278,8 @@ pub fn save_rgba8_to_disk(
 
     match format {
         LiveExportFormat::Jpeg => {
-            let rgb8 = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-            let file = File::create(dst_path)
-                .map_err(|e| format!("Failed creating '{}': {e}", dst_path.display()))?;
-            let writer = BufWriter::new(file);
-            let mut enc = JpegEncoder::new_with_quality(writer, jpeg_quality.clamp(70, 100));
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding JPEG '{}': {e}", dst_path.display()))
+            let rgb8 = flatten_rgba8_to_opaque_white_rgb8(img);
+            save_rgb8_jpeg_with_srgb_icc(&rgb8, dst_path, jpeg_quality.clamp(70, 100))
         }
         LiveExportFormat::Png => img
             .save_with_format(dst_path, ImageFormat::Png)
@@ -309,12 +305,7 @@ pub fn save_rgb_f32_clean_copy(
     match format {
         LiveExportFormat::Jpeg => {
             let rgb8 = graded_f32.to_rgb8_image();
-            let file = File::create(&clean_path)
-                .map_err(|e| format!("Failed creating '{}': {e}", clean_path.display()))?;
-            let writer = BufWriter::new(file);
-            let mut enc = JpegEncoder::new_with_quality(writer, jpeg_quality.clamp(70, 100));
-            enc.encode_image(&rgb8)
-                .map_err(|e| format!("Failed encoding clean JPEG: {e}"))?;
+            save_rgb8_jpeg_with_srgb_icc(&rgb8, &clean_path, jpeg_quality.clamp(70, 100))?;
         }
         LiveExportFormat::Png => {
             graded_f32

@@ -13,6 +13,8 @@ import {
   FlipHorizontal2,
   Grid3x3,
   GripHorizontal,
+  Lock,
+  LockOpen,
   Maximize2,
   Minimize2,
   MoveHorizontal,
@@ -23,6 +25,7 @@ import {
   RotateCw,
   Save,
   Sparkles,
+  SunMedium,
 } from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import { WebGlLutRenderer } from "../lib/webglLutRenderer";
@@ -33,6 +36,7 @@ import type {
   FineTuneParams,
   LiveFeedSelectionConfig,
   LiveFilmstripItem,
+  LiveSceneAnalysisPayload,
   OverlayConfig,
   OverlayVisualAssets,
   PreviewLutPayload,
@@ -51,6 +55,22 @@ interface CameraFeedViewProps {
   busyQuickPrinting: boolean;
   quickPrintJob: PrintJobConfig;
   onChangeQuickPrintJob: (next: PrintJobConfig) => void;
+  onPreviewLivePrintFile?: (
+    job: PrintJobConfig,
+    latestShot: LiveFilmstripItem | null,
+    liveFrameGetter: () => string | null
+  ) => void;
+  onOpenLastPrintPreview?: (job: PrintJobConfig) => void;
+  onStatusToast?: (msg: string, isError?: boolean) => void;
+  liveSceneAnalysis: LiveSceneAnalysisPayload | null;
+  autoLightingEnabled: boolean;
+  gradeLocked: boolean;
+  onToggleAutoLighting: () => void;
+  onToggleGradeLocked: () => void;
+  onContinuousAnalyzeProbe: (
+    probeDataUrl: string,
+    resetSmoothing?: boolean
+  ) => Promise<void>;
   autoRotate: boolean;
   manualRotationDeg: number;
   onToggleAutoRotate: () => void;
@@ -62,7 +82,6 @@ interface CameraFeedViewProps {
   onResizeStackedHeight: (nextHeight: number) => void;
   onToggleExpand: () => void;
   onDisconnect: () => void;
-  onAnalyzeSceneFrame: (dataUrl: string, label: string) => void;
   onCaptureSnapshot: (
     fullResDataUrl: string,
     printOverride?: PrintJobConfig | null
@@ -227,6 +246,15 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   busyQuickPrinting,
   quickPrintJob,
   onChangeQuickPrintJob,
+  onPreviewLivePrintFile,
+  onOpenLastPrintPreview,
+  onStatusToast,
+  liveSceneAnalysis,
+  autoLightingEnabled,
+  gradeLocked,
+  onToggleAutoLighting,
+  onToggleGradeLocked,
+  onContinuousAnalyzeProbe,
   autoRotate,
   manualRotationDeg,
   onToggleAutoRotate,
@@ -238,7 +266,6 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   onResizeStackedHeight,
   onToggleExpand,
   onDisconnect,
-  onAnalyzeSceneFrame,
   onCaptureSnapshot,
   onDirectPrintLatestShot,
   onSelectLiveShot,
@@ -257,6 +284,8 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   const fineTuneRef = useRef<FineTuneParams>(fineTune);
   const mirrorRef = useRef<boolean>(false);
   const liveGradeRef = useRef<boolean>(true);
+  const continuousAnalyzeRef = useRef(onContinuousAnalyzeProbe);
+  continuousAnalyzeRef.current = onContinuousAnalyzeProbe;
   const rawVideoDimsRef = useRef<{ w: number; h: number }>({
     w: 1280,
     h: 720,
@@ -536,6 +565,54 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     };
   }, [autoRotate, connecting, streamError, grabRawSensorProbeDataUrl]);
 
+  // Continuous Real-Time Scene & Lighting Analyzer (~550ms throttled, single-flight guarded, 256px probe)
+  useEffect(() => {
+    if (
+      connecting ||
+      Boolean(streamError) ||
+      !autoLightingEnabled ||
+      gradeLocked
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const runLightingTick = async () => {
+      if (cancelled || inFlight) return;
+      const probeUrl = grabFrameDataUrl(256, false);
+      if (!probeUrl) return;
+      inFlight = true;
+      try {
+        await continuousAnalyzeRef.current(probeUrl, false);
+      } catch {
+        // Ignore transient probe errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const immediate = setTimeout(() => {
+      void runLightingTick();
+    }, 140);
+    const interval = setInterval(() => {
+      void runLightingTick();
+    }, 550);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(immediate);
+      clearInterval(interval);
+    };
+  }, [
+    connecting,
+    streamError,
+    autoLightingEnabled,
+    gradeLocked,
+    grabFrameDataUrl,
+  ]);
+
   // Sidebar "Capture Snapshot" button trigger
   useEffect(() => {
     const onTrigger = () => {
@@ -592,11 +669,11 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
 
         setTimeout(() => {
           if (cancelled) return;
-          const proxyUrl = grabFrameDataUrl(960, false);
-          if (proxyUrl) {
-            onAnalyzeSceneFrame(proxyUrl, `${selection.deviceLabel} (Live)`);
+          const probeUrl = grabFrameDataUrl(256, false);
+          if (probeUrl) {
+            void continuousAnalyzeRef.current(probeUrl, true);
           }
-        }, 320);
+        }, 280);
 
         const tick = () => {
           if (cancelled) return;
@@ -647,7 +724,6 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
     stopActiveTracks,
     syncRotatedStreamDims,
     grabFrameDataUrl,
-    onAnalyzeSceneFrame,
   ]);
 
   const updateSplitFromClientX = (clientX: number) => {
@@ -974,6 +1050,51 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
               </span>
             </div>
 
+            {/* Real-Time Scene & Lighting Diagnostic HUD */}
+            {liveSceneAnalysis && (
+              <div className="absolute top-9 left-2.5 flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded bg-[#141414]/90 border border-[#363636] text-[10.5px] text-[#e8e8e8] shadow-[0_4px_14px_rgba(0,0,0,0.5)] max-w-[68%] pointer-events-none z-10">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    gradeLocked
+                      ? "bg-[#ffb547]"
+                      : autoLightingEnabled
+                      ? "bg-[#2d9d78] animate-pulse"
+                      : "bg-[#7a7a7a]"
+                  }`}
+                />
+                <span className="font-semibold text-[#9ed0ff]">
+                  {liveSceneAnalysis.sceneLighting}
+                </span>
+                <span className="text-[#666666]">·</span>
+                <span className="text-[#dcdcdc] tabular-nums">
+                  {liveSceneAnalysis.exposureStatus} (L*{" "}
+                  {Math.round(
+                    liveSceneAnalysis.diagnostics.brightnessScore ??
+                      liveSceneAnalysis.diagnostics.meanLuma
+                  )}
+                  )
+                </span>
+                <span className="text-[#666666] hidden sm:inline">·</span>
+                <span className="text-[#cfcfcf] tabular-nums hidden sm:inline">
+                  WB{" "}
+                  {liveSceneAnalysis.diagnostics.neutralCastB >= 0 ? "+" : ""}
+                  {Math.round(liveSceneAnalysis.diagnostics.neutralCastB)}b*
+                </span>
+                <span className="text-[#666666] hidden md:inline">·</span>
+                <span className="text-[#cfcfcf] tabular-nums hidden md:inline">
+                  Shp{" "}
+                  {Math.round(
+                    liveSceneAnalysis.diagnostics.sharpnessScore ?? 0
+                  )}
+                </span>
+                {gradeLocked && (
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded bg-[#422e14] border border-[#755122] text-[#ffd48a] text-[9.5px] font-semibold">
+                    LOCKED
+                  </span>
+                )}
+              </div>
+            )}
+
             {/* Live View Helper Buttons (Including Auto + 90° Orientation Control) */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1">
               <button
@@ -1106,30 +1227,66 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
               )}
             </div>
 
-            {/* Bottom Shutter, Direct Print & Re-Analyze Action Bar */}
-            <div className="absolute bottom-2.5 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none">
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#b4b4b4] border border-[#2f2f2f] hidden md:inline-block">
+            {/* Enlarged Shoot-Ready Bottom Action Bar (48px-52px height, responsive wrap) */}
+            <div className="absolute bottom-3 inset-x-3 flex items-end justify-between gap-2 pointer-events-none z-20">
+              <span className="px-2 py-1 rounded bg-[#121212]/88 text-[10.5px] text-[#bdbdbd] border border-[#2f2f2f] hidden xl:inline-block">
                 {liveGradeEnabled ? "Before" : "Clean Stream"}
               </span>
 
-              <div className="flex items-center gap-1.5 pointer-events-auto mx-auto">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const proxyUrl = grabFrameDataUrl(960, false);
-                    if (proxyUrl) {
-                      onAnalyzeSceneFrame(
-                        proxyUrl,
-                        `${selection.deviceLabel} (Live)`
-                      );
-                    }
-                  }}
-                  title="Re-analyze current camera lighting for Adaptive Auto-Grade & Histogram"
-                  className="px-2.5 py-1.5 rounded-full bg-[#181818]/95 hover:bg-[#282828] border border-[#3e3e3e] text-[10.5px] text-[#dcdcdc] cursor-pointer shadow-md"
-                >
-                  Analyze Lighting
-                </button>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 pointer-events-auto mx-auto max-w-full">
+                {/* Continuous Auto Lighting + Lock Grade Split Pill */}
+                <div className="flex items-stretch min-h-[48px] sm:min-h-[50px] rounded-full bg-[#181818]/96 border border-[#454545] shadow-[0_8px_24px_rgba(0,0,0,0.62)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={onToggleAutoLighting}
+                    title="Continuously analyze live camera lighting & scene in real time with flicker-free EMA smoothing"
+                    className={`flex items-center gap-2 px-5 py-3 text-[15px] font-semibold leading-none cursor-pointer transition-colors ${
+                      autoLightingEnabled && !gradeLocked
+                        ? "bg-[#173026] hover:bg-[#1e3d31] text-[#a7f5d0]"
+                        : "bg-[#1a1a1a] hover:bg-[#262626] text-[#e0e0e0]"
+                    }`}
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        autoLightingEnabled && !gradeLocked
+                          ? "bg-[#2d9d78] animate-pulse"
+                          : autoLightingEnabled && gradeLocked
+                          ? "bg-[#e68619]"
+                          : "bg-[#6e6e6e]"
+                      }`}
+                    />
+                    <SunMedium className="w-[18px] h-[18px] shrink-0" />
+                    <span className="whitespace-nowrap">
+                      Auto Lighting: {autoLightingEnabled ? "ON" : "OFF"}
+                    </span>
+                  </button>
 
+                  <button
+                    type="button"
+                    onClick={onToggleGradeLocked}
+                    title={
+                      gradeLocked
+                        ? "Grade is FROZEN — click to unlock real-time lighting updates"
+                        : "Freeze current color grade right before taking a shot"
+                    }
+                    className={`flex items-center gap-1.5 px-4 py-3 text-[14px] font-semibold leading-none border-l border-[#3c3c3c] cursor-pointer transition-colors ${
+                      gradeLocked
+                        ? "bg-[#3d2a12] hover:bg-[#4d3517] text-[#ffd48a]"
+                        : "bg-[#1d1d1d] hover:bg-[#292929] text-[#dcdcdc]"
+                    }`}
+                  >
+                    {gradeLocked ? (
+                      <Lock className="w-[18px] h-[18px] text-[#ffb547] shrink-0" />
+                    ) : (
+                      <LockOpen className="w-[18px] h-[18px] text-[#b8b8b8] shrink-0" />
+                    )}
+                    <span className="whitespace-nowrap">
+                      {gradeLocked ? "Locked" : "Lock"}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Primary Capture Snapshot Button */}
                 <button
                   type="button"
                   disabled={busyCapturing}
@@ -1137,19 +1294,31 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
                     const fullUrl = grabFrameDataUrl(undefined, true);
                     if (fullUrl) onCaptureSnapshot(fullUrl, null);
                   }}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#e34850] hover:bg-[#f2555d] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer shadow-[0_6px_18px_rgba(0,0,0,0.55)] transition-transform active:scale-95"
+                  className="min-h-[48px] sm:min-h-[50px] flex items-center gap-2.5 px-6 py-3 rounded-full bg-[#e34850] hover:bg-[#f2555d] active:bg-[#cc3b43] disabled:opacity-50 text-white font-semibold text-[15.5px] leading-none cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.62)] transition-all active:scale-[0.98]"
                 >
-                  <Aperture className="w-4 h-4 shrink-0" />
+                  <Aperture className="w-5 h-5 shrink-0" />
                   <span className="whitespace-nowrap">
                     {busyCapturing ? "Capturing..." : "Capture Snapshot"}
                   </span>
                 </button>
 
+                {/* Enlarged Split Direct Print Pill */}
                 <LivePrintCluster
+                  size="lg"
                   printJob={quickPrintJob}
                   onChangePrintJob={onChangeQuickPrintJob}
                   busyPrinting={busyQuickPrinting || busyCapturing}
                   disabled={busyCapturing}
+                  onStatusToast={onStatusToast}
+                  onOpenLastPrintPreview={onOpenLastPrintPreview}
+                  onPreviewPrintFile={
+                    onPreviewLivePrintFile
+                      ? (job) =>
+                          onPreviewLivePrintFile(job, latestShot, () =>
+                            grabFrameDataUrl(undefined, true)
+                          )
+                      : undefined
+                  }
                   buttonLabel={
                     latestShot
                       ? `Print #${String(latestShot.shotIndex).padStart(3, "0")}`
@@ -1181,7 +1350,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
                 />
               </div>
 
-              <span className="px-1.5 py-0.5 rounded bg-[#121212]/85 text-[10px] text-[#75b8ff] border border-[#2f2f2f] font-medium hidden md:inline-block">
+              <span className="px-2 py-1 rounded bg-[#121212]/88 text-[10.5px] text-[#75b8ff] border border-[#2f2f2f] font-medium hidden xl:inline-block">
                 {liveGradeEnabled
                   ? previewLut?.gradeTitle ?? "Live LUT"
                   : `${streamDims.w}p`}

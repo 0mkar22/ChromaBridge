@@ -1,10 +1,11 @@
 use crate::camera_watcher::LiveWatcherHandle;
-use crate::tether::TetherSessionHandle;
 use crate::color_engine::adaptive::AiVisionRefinement;
 use crate::color_engine::analyzer::ImageDiagnostics;
+use crate::color_engine::live_smoother::LiveLightingSmoother;
 use crate::color_engine::reference_match::ReferenceStats;
 use crate::color_engine::RgbF32Image;
 use crate::photoshop_bridge::ExportedProxyInfo;
+use crate::tether::TetherSessionHandle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -113,9 +114,11 @@ pub struct AppState {
     pub active_image: Mutex<Option<CachedTargetImage>>,
     pub active_reference: Mutex<Option<CachedReference>>,
     pub ai_refinement: Mutex<Option<AiVisionRefinement>>,
+    pub live_smoother: Mutex<LiveLightingSmoother>,
     pub batch_cancel_flag: Mutex<Arc<AtomicBool>>,
     pub live_watcher: Mutex<Option<LiveWatcherHandle>>,
     pub tether_session: Mutex<Option<TetherSessionHandle>>,
+    pub last_print_file: Mutex<Option<PathBuf>>,
     pub settings: Mutex<AppSettings>,
 }
 
@@ -125,9 +128,11 @@ impl AppState {
             active_image: Mutex::new(None),
             active_reference: Mutex::new(None),
             ai_refinement: Mutex::new(None),
+            live_smoother: Mutex::new(LiveLightingSmoother::default()),
             batch_cancel_flag: Mutex::new(Arc::new(AtomicBool::new(false))),
             live_watcher: Mutex::new(None),
             tether_session: Mutex::new(None),
+            last_print_file: Mutex::new(None),
             settings: Mutex::new(initial_settings),
         }
     }
