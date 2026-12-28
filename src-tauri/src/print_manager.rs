@@ -759,6 +759,12 @@ function Set-TicketFeatureOption([string]$featureName, [System.Xml.XmlElement]$s
         [void]$feat.RemoveChild($old)
     }}
     $imported = $ticketXml.ImportNode($sourceOption, $true)
+    # Strip any attributes other than 'name' (PrintTicket Option only allows 'name')
+    foreach ($attr in @($imported.Attributes)) {{
+        if ($attr.Name -ne 'name') {{
+            [void]$imported.RemoveAttribute($attr.Name)
+        }}
+    }}
     [void]$feat.AppendChild($imported)
 }}
 
