@@ -4,8 +4,8 @@ pub mod camera_watcher;
 pub mod color_engine;
 pub mod commands;
 pub mod overlay_engine;
-pub mod photoshop_bridge;
 pub mod print_manager;
+pub mod session_manager;
 pub mod state;
 pub mod tether;
 
@@ -41,8 +41,6 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::check_photoshop_status,
-            commands::grab_active_canvas,
             commands::load_local_image,
             commands::load_clipboard_image,
             commands::load_reference_from_path,
@@ -54,7 +52,6 @@ pub fn run() {
             commands::compute_preview_lut,
             commands::export_cube_lut,
             commands::export_standalone_graded_image,
-            commands::apply_to_photoshop,
             commands::refine_ai_vision,
             commands::scan_batch_folder,
             commands::extract_thumbnail,
@@ -92,6 +89,11 @@ pub fn run() {
             commands::start_tether_live_view,
             commands::stop_tether_live_view,
             commands::trigger_tether_shutter,
+            commands::list_event_sessions,
+            commands::create_event_session,
+            commands::load_event_session,
+            commands::update_event_session,
+            commands::delete_event_session,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChromaBridge Tauri application");

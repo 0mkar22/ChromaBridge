@@ -162,7 +162,7 @@ pub fn build_adaptive_proposals(
     ]
 }
 
-/// Generates a base `Lut3D` (`17` for preview, `33` for `.cube` / Photoshop / Batch) tailored to `diag`.
+/// Generates a base `Lut3D` (`17` for preview, `33` for `.cube` / export / Batch) tailored to `diag`.
 pub fn generate_adaptive_base_lut(
     size: usize,
     style: AdaptiveStyle,
@@ -352,7 +352,7 @@ pub fn query_gemini_vision(
 
     let b64_img = base64::engine::general_purpose::STANDARD.encode(proxy_jpeg_bytes);
     let prompt = format!(
-        "Analyze this photograph for professional color grading in Photoshop. \
+        "Analyze this photograph for professional color grading. \
          Measured LAB cast: a*={:.1}, b*={:.1}, dynamic range={:.1} EV, skin area={:.1}%. \
          Return strict JSON with keys: \
          sceneType (short label e.g. 'Golden Hour Portrait', 'Moody Street Night', 'Studio Product', 'Alpine Landscape'), \

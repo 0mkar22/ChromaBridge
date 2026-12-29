@@ -48,7 +48,7 @@ body,
   font-family: "Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas, monospace;
 }
 
-/* Custom Adobe-style compact scrollbars */
+/* Custom workstation compact scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -67,7 +67,7 @@ body,
   background: #525252;
 }
 
-/* Precision Photoshop-grade range sliders */
+/* Precision darkroom range sliders */
 input[type="range"].cb-slider {
   -webkit-appearance: none;
   appearance: none;

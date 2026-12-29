@@ -612,7 +612,6 @@ pub fn spawn_live_camera_watcher(
                         *guard = Some(CachedTargetImage {
                             source_label: file_name.clone(),
                             source_path: Some(path.to_string_lossy().to_string()),
-                            source_is_ps: false,
                             source_is_raw: is_raw,
                             orig_width: orig_w,
                             orig_height: orig_h,
@@ -621,14 +620,12 @@ pub fn spawn_live_camera_watcher(
                             proxy_data_url: proxy_url.clone(),
                             diagnostics: diagnostics.clone(),
                             target_stats,
-                            ps_doc_info: None,
                         });
                     }
 
                     let loaded_payload = LoadedImagePayload {
                         source_label: file_name.clone(),
                         source_path: Some(path.to_string_lossy().to_string()),
-                        source_is_ps: false,
                         source_is_raw: is_raw,
                         orig_width: orig_w,
                         orig_height: orig_h,
@@ -637,7 +634,6 @@ pub fn spawn_live_camera_watcher(
                         proxy_data_url: proxy_url,
                         diagnostics,
                         proposals,
-                        ps_doc_info: None,
                         warnings: Vec::new(),
                     };
 

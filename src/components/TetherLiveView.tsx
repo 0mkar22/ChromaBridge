@@ -10,6 +10,8 @@ import {
   Aperture,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Eye,
   Grid3x3,
   GripHorizontal,
@@ -94,6 +96,8 @@ interface TetherLiveViewProps {
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
+  filmstripCollapsed?: boolean;
+  onToggleFilmstripCollapsed?: () => void;
 }
 
 function computeAnchorPos(
@@ -222,6 +226,8 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
+  filmstripCollapsed = false,
+  onToggleFilmstripCollapsed,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1417,17 +1423,38 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
         )}
       </div>
 
-      {/* Tethered Auto-Imported Shots Filmstrip */}
+      {/* Tethered Auto-Imported Shots Filmstrip (Collapsible) */}
       {liveFilmstrip.length > 0 && (
-        <div className="px-2.5 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1">
-          <div className="flex items-center justify-between text-[10px] text-[#a8a8a8]">
-            <span className="font-medium text-[#d4d4d4] tabular-nums">
-              USB Tethered Shots ({liveFilmstrip.length})
-            </span>
-            <span>
-              Click shot to inspect full-res grade · Printer icon to print
-            </span>
+        <div className="px-3 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1.5">
+          <div className="flex items-center justify-between text-[10.5px] text-[#a8a8a8]">
+            <button
+              type="button"
+              onClick={onToggleFilmstripCollapsed}
+              className="flex items-center gap-1.5 font-medium text-[#dfdfdf] hover:text-white tabular-nums cursor-pointer"
+            >
+              {filmstripCollapsed ? (
+                <ChevronUp className="w-3.5 h-3.5 text-[#9a9a9a]" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a]" />
+              )}
+              <span>USB Tethered Shots ({liveFilmstrip.length})</span>
+            </button>
+            <div className="flex items-center gap-2">
+              <span className="hidden sm:inline">
+                Click shot to inspect full-res grade · Printer icon to print
+              </span>
+              {onToggleFilmstripCollapsed && (
+                <button
+                  type="button"
+                  onClick={onToggleFilmstripCollapsed}
+                  className="px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#303030] border border-[#353535] text-[10px] text-[#d2d2d2] cursor-pointer"
+                >
+                  {filmstripCollapsed ? "Show" : "Hide"}
+                </button>
+              )}
+            </div>
           </div>
+          {!filmstripCollapsed && (
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
             {liveFilmstrip.map((shot) => {
               const selected = activeLiveShotIndex === shot.shotIndex;
@@ -1497,6 +1524,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
               );
             })}
           </div>
+          )}
         </div>
       )}
 

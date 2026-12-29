@@ -27,10 +27,6 @@ use crate::overlay_engine::{
     load_event_overlay_preset, render_crisp_qr_card, save_event_overlay_preset,
     OverlayAssetPreview, OverlayConfig, OverlayPresetMeta, PreparedOverlayCache, QrPreviewPayload,
 };
-use crate::photoshop_bridge::{
-    apply_grade_to_photoshop, detect_photoshop, export_active_canvas_proxy, ApplyResult,
-    ExportedProxyInfo, FallbackNativeParams, PhotoshopStatus,
-};
 use crate::print_manager::{
     compute_cover_crop_rect, flatten_rgba8_to_opaque_white_rgb8, list_system_printers,
     open_printer_driver_properties_dialog, prepare_clean_print_ready_file, print_ready_spool_file,
@@ -38,9 +34,13 @@ use crate::print_manager::{
     PrintExecutionReport, PrintFitMode, PrintJobConfig, PrintOrientation, PrinterInfo,
     LAST_PRINT_READY_FILENAME,
 };
+use crate::session_manager::{
+    create_session_in_dir, delete_session_in_dir, list_sessions_in_dir, load_session_in_dir,
+    update_session_in_dir, CreateEventSessionRequest, EventSession,
+};
 use crate::state::{
-    luts_output_dir, saved_looks_dir, temp_print_dir, AppSettings, AppState, CachedReference,
-    CachedTargetImage, SavedLookMeta, SavedLookRecord,
+    saved_looks_dir, temp_print_dir, AppSettings, AppState, CachedReference, CachedTargetImage,
+    SavedLookMeta, SavedLookRecord,
 };
 use crate::tether::types::TetherCameraInfo;
 use crate::tether::{
@@ -63,7 +63,6 @@ use uuid::Uuid;
 pub struct LoadedImagePayload {
     pub source_label: String,
     pub source_path: Option<String>,
-    pub source_is_ps: bool,
     pub source_is_raw: bool,
     pub orig_width: u32,
     pub orig_height: u32,
@@ -72,7 +71,6 @@ pub struct LoadedImagePayload {
     pub proxy_data_url: String,
     pub diagnostics: ImageDiagnostics,
     pub proposals: Vec<AdaptiveProposal>,
-    pub ps_doc_info: Option<ExportedProxyInfo>,
     pub warnings: Vec<String>,
 }
 
@@ -112,15 +110,6 @@ pub struct PreviewLutPayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ApplyPhotoshopRequest {
-    pub grade: GradeSpec,
-    pub fine_tune: FineTuneParams,
-    pub custom_label: Option<String>,
-    pub include_native_layers: Option<bool>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ThumbnailPayload {
     pub path: String,
     pub data_url: String,
@@ -150,9 +139,7 @@ fn store_loaded_target(
     orig_h: u32,
     source_label: String,
     source_path: Option<String>,
-    source_is_ps: bool,
     source_is_raw: bool,
-    ps_doc_info: Option<ExportedProxyInfo>,
     warnings: Vec<String>,
     state: &AppState,
 ) -> Result<LoadedImagePayload, String> {
@@ -176,7 +163,6 @@ fn store_loaded_target(
     let cached = CachedTargetImage {
         source_label: source_label.clone(),
         source_path: source_path.clone(),
-        source_is_ps,
         source_is_raw,
         orig_width: orig_w,
         orig_height: orig_h,
@@ -185,7 +171,6 @@ fn store_loaded_target(
         proxy_data_url: data_url.clone(),
         diagnostics: diagnostics.clone(),
         target_stats,
-        ps_doc_info: ps_doc_info.clone(),
     };
 
     if let Ok(mut guard) = state.active_image.lock() {
@@ -195,7 +180,6 @@ fn store_loaded_target(
     Ok(LoadedImagePayload {
         source_label,
         source_path,
-        source_is_ps,
         source_is_raw,
         orig_width: orig_w,
         orig_height: orig_h,
@@ -204,7 +188,6 @@ fn store_loaded_target(
         proxy_data_url: data_url,
         diagnostics,
         proposals,
-        ps_doc_info,
         warnings,
     })
 }
@@ -264,86 +247,6 @@ fn build_base_lut_for_active(
     }
 }
 
-fn compute_fallback_native_params(lut: &Lut3D, ft: &FineTuneParams) -> FallbackNativeParams {
-    // Sample shadow (0.25), midtone (0.5), and highlight (0.75) neutral grays through baked LUT
-    // to derive accurate fallback Curves & Color Balance values if Photoshop Color Lookup is unavailable
-    let sh = lut.sample_trilinear([0.25, 0.25, 0.25]);
-    let mid = lut.sample_trilinear([0.50, 0.50, 0.50]);
-    let hi = lut.sample_trilinear([0.75, 0.75, 0.75]);
-
-    let sh_luma = (0.2126 * sh[0] + 0.7152 * sh[1] + 0.0722 * sh[2]).clamp(0.0, 1.0);
-    let hi_luma = (0.2126 * hi[0] + 0.7152 * hi[1] + 0.0722 * hi[2]).clamp(0.0, 1.0);
-
-    let to_cb = |rgb: [f32; 3], luma: f32| -> [i32; 3] {
-        [
-            ((rgb[0] - luma) * 160.0).round().clamp(-100.0, 100.0) as i32,
-            ((rgb[1] - luma) * 160.0).round().clamp(-100.0, 100.0) as i32,
-            ((rgb[2] - luma) * 160.0).round().clamp(-100.0, 100.0) as i32,
-        ]
-    };
-
-    let mid_luma = (0.2126 * mid[0] + 0.7152 * mid[1] + 0.0722 * mid[2]).clamp(0.0, 1.0);
-
-    FallbackNativeParams {
-        shadow_rgb: to_cb(sh, sh_luma),
-        mid_rgb: to_cb(mid, mid_luma),
-        high_rgb: to_cb(hi, hi_luma),
-        curve_shadow_out: (sh_luma * 255.0).round().clamp(8.0, 120.0) as i32,
-        curve_high_out: (hi_luma * 255.0).round().clamp(135.0, 248.0) as i32,
-        vibrance: ft.vibrance.round().clamp(-100.0, 100.0) as i32,
-    }
-}
-
-#[tauri::command]
-pub async fn check_photoshop_status() -> Result<PhotoshopStatus, String> {
-    tauri::async_runtime::spawn_blocking(detect_photoshop)
-        .await
-        .map_err(|e| format!("Task join error: {e}"))
-}
-
-#[tauri::command]
-pub async fn grab_active_canvas(state: State<'_, AppState>) -> Result<LoadedImagePayload, String> {
-    let exported = tauri::async_runtime::spawn_blocking(|| export_active_canvas_proxy(1600))
-        .await
-        .map_err(|e| format!("Task join error: {e}"))??;
-
-    let proxy_path = PathBuf::from(&exported.proxy_path);
-    let (rgb, _, _) = extract_fast_preview_rgb8(&proxy_path, 1600)?;
-    let _ = std::fs::remove_file(&proxy_path);
-
-    let mut warnings = Vec::new();
-    if !exported.color_mode.contains("RGB") {
-        warnings.push(format!(
-            "Active document is in {} mode. Convert to RGB Color for exact 3D LUT matching.",
-            exported.color_mode.replace("DocumentMode.", "")
-        ));
-    }
-    if exported.bit_depth.contains("THIRTYTWO") {
-        warnings.push(
-            "Active document is 32-bit HDR; 8-bit or 16-bit RGB is recommended for standard sRGB 3D LUTs."
-                .to_string(),
-        );
-    } else if exported.bit_depth.contains("SIXTEEN") {
-        warnings.push("16-bit RGB detected — 33×33×33 LUT will apply smoothly without banding.".to_string());
-    }
-    if !exported.is_saved {
-        warnings.push("Document has unsaved changes (non-destructive ChromaBridge layer group is still safe to apply).".to_string());
-    }
-
-    store_loaded_target(
-        rgb,
-        exported.width,
-        exported.height,
-        exported.doc_name.clone(),
-        None,
-        true,
-        false,
-        Some(exported),
-        warnings,
-        &state,
-    )
-}
-
 #[tauri::command]
 pub async fn load_local_image(
     path: String,
@@ -357,7 +260,7 @@ pub async fn load_local_image(
     let p_clone = p.clone();
     let (rgb, orig_w, orig_h) = tauri::async_runtime::spawn_blocking(move || {
         if is_raw {
-            // For single-image grading / spot-check of RAW files, develop into f32 and downsample to 1024px proxy
+            // For single-image grading / spot-check of RAW files, develop into f32 and downsample to 1600px proxy
             // so white balance & demosaiced tones match batch output accurately (falling back to embedded preview only if needed)
             match crate::color_engine::raw_decoder::develop_raw_f32(&p_clone) {
                 Ok(f32_img) => {
@@ -387,9 +290,7 @@ pub async fn load_local_image(
         orig_h,
         label,
         Some(p.to_string_lossy().to_string()),
-        false,
         is_raw,
-        None,
         Vec::new(),
         &state,
     )
@@ -427,8 +328,6 @@ pub async fn load_clipboard_image(
         },
         None,
         false,
-        false,
-        None,
         Vec::new(),
         &state,
     )
@@ -692,65 +591,6 @@ pub async fn export_cube_lut(
 }
 
 #[tauri::command]
-pub async fn apply_to_photoshop(
-    request: ApplyPhotoshopRequest,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ApplyResult, String> {
-    let (base_lut, auto_title) = build_base_lut_for_active(33, &request.grade, &state)?;
-    let label = request
-        .custom_label
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or(auto_title);
-
-    // Bake fine-tuning at full strength (bake_intensity = false) because Photoshop group opacity carries Intensity!
-    let baked_for_ps = base_lut.bake_with_fine_tune(&request.fine_tune, false);
-    let fallback_params = compute_fallback_native_params(&baked_for_ps, &request.fine_tune);
-
-    let app_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
-    let luts_dir = luts_output_dir(&app_dir)?;
-
-    let safe_slug: String = label
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(40)
-        .collect();
-    let cube_path = luts_dir.join(format!("CB_{}_{}.cube", safe_slug, &Uuid::new_v4().to_string()[..8]));
-    let cube_text = baked_for_ps.to_cube_string(&format!("ChromaBridge - {label}"));
-    std::fs::write(&cube_path, cube_text)
-        .map_err(|e| format!("Failed saving temporary .cube LUT: {e}"))?;
-
-    let include_native = request.include_native_layers.unwrap_or_else(|| {
-        state
-            .settings
-            .lock()
-            .map(|s| s.include_native_ps_layers)
-            .unwrap_or(false)
-    });
-    let intensity_pct = (request.fine_tune.intensity * 100.0).clamp(0.0, 100.0);
-    let sharpness_pct = request.fine_tune.sharpness.clamp(0.0, 100.0);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        apply_grade_to_photoshop(
-            &cube_path,
-            &label,
-            intensity_pct,
-            sharpness_pct,
-            include_native,
-            &fallback_params,
-        )
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
-}
-
-#[tauri::command]
 pub async fn refine_ai_vision(
     state: State<'_, AppState>,
 ) -> Result<(AiVisionRefinement, Vec<AdaptiveProposal>), String> {
@@ -769,7 +609,7 @@ pub async fn refine_ai_vision(
             .map_err(|_| "Active image lock poisoned".to_string())?;
         let target = guard
             .as_ref()
-            .ok_or_else(|| "Load or grab an image first before running AI Vision analysis.".to_string())?;
+            .ok_or_else(|| "Load an image first before running AI Vision analysis.".to_string())?;
         (target.proxy_jpeg_bytes.clone(), target.diagnostics.clone())
     };
 
@@ -1419,7 +1259,7 @@ async fn build_verified_print_ready_file(
         } else {
             (
                 fallback_proxy
-                    .ok_or_else(|| "Load or grab an image first before printing.".to_string())?,
+                    .ok_or_else(|| "Load an image first before printing.".to_string())?,
                 false,
             )
         };
@@ -1801,10 +1641,10 @@ pub async fn analyze_live_frame(
     let scene_lighting = classify_scene_lighting(&smoothed_diag);
     let exposure_status = describe_exposure_status(&smoothed_diag);
 
-    // Keep active_image diagnostics synced while streaming live video (without overwriting an inspected disk/PS file)
+    // Keep active_image diagnostics synced while streaming live video (without overwriting an inspected disk file)
     if let Ok(mut guard) = state.active_image.lock() {
         match guard.as_mut() {
-            Some(existing) if existing.source_path.is_none() && !existing.source_is_ps => {
+            Some(existing) if existing.source_path.is_none() => {
                 existing.diagnostics = smoothed_diag.clone();
                 existing.target_stats = target_stats;
                 existing.proxy_f32 = probe_f32;
@@ -1815,7 +1655,6 @@ pub async fn analyze_live_frame(
                 *guard = Some(CachedTargetImage {
                     source_label: "Live Camera Scene".to_string(),
                     source_path: None,
-                    source_is_ps: false,
                     source_is_raw: false,
                     orig_width: orig_w,
                     orig_height: orig_h,
@@ -1824,7 +1663,6 @@ pub async fn analyze_live_frame(
                     proxy_data_url: String::new(),
                     diagnostics: smoothed_diag.clone(),
                     target_stats,
-                    ps_doc_info: None,
                 });
             }
             _ => {}
@@ -1962,8 +1800,6 @@ pub async fn process_camera_snapshot(
         clean_label.clone(),
         Some(source_path_str.clone()),
         false,
-        false,
-        None,
         Vec::new(),
         &state,
     )?;
@@ -2219,4 +2055,101 @@ pub async fn trigger_tether_shutter(state: State<'_, AppState>) -> Result<(), St
     })
     .await
     .map_err(|e| format!("Shutter task join error: {e}"))?
+}
+
+// --- Feature 5: Standalone Event Session Manager Commands ---
+
+#[tauri::command]
+pub async fn list_event_sessions(app: AppHandle) -> Result<Vec<EventSession>, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    list_sessions_in_dir(&app_dir)
+}
+
+#[tauri::command]
+pub async fn create_event_session(
+    request: CreateEventSessionRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EventSession, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let created = create_session_in_dir(&app_dir, request)?;
+    if let Ok(mut s_guard) = state.settings.lock() {
+        s_guard.last_event_session_id = Some(created.id.clone());
+        if !created.output_folder.is_empty() {
+            s_guard.last_live_output_dir = created.output_folder.clone();
+        }
+        if !created.hot_folder.is_empty() {
+            s_guard.last_live_watch_dir = created.hot_folder.clone();
+        }
+        if !created.selected_printer.is_empty() {
+            s_guard.last_printer_name = created.selected_printer.clone();
+        }
+        let _ = s_guard.save_to_dir(&app_dir);
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn load_event_session(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EventSession, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let session = load_session_in_dir(&app_dir, &id)?;
+    if let Ok(mut s_guard) = state.settings.lock() {
+        s_guard.last_event_session_id = Some(session.id.clone());
+        if !session.output_folder.is_empty() {
+            s_guard.last_live_output_dir = session.output_folder.clone();
+        }
+        if !session.hot_folder.is_empty() {
+            s_guard.last_live_watch_dir = session.hot_folder.clone();
+        }
+        if !session.selected_printer.is_empty() {
+            s_guard.last_printer_name = session.selected_printer.clone();
+        }
+        let _ = s_guard.save_to_dir(&app_dir);
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn update_event_session(
+    session: EventSession,
+    app: AppHandle,
+) -> Result<EventSession, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    update_session_in_dir(&app_dir, session)
+}
+
+#[tauri::command]
+pub async fn delete_event_session(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    delete_session_in_dir(&app_dir, &id)?;
+    if let Ok(mut s_guard) = state.settings.lock() {
+        if s_guard.last_event_session_id.as_deref() == Some(id.trim()) {
+            s_guard.last_event_session_id = None;
+            let _ = s_guard.save_to_dir(&app_dir);
+        }
+    }
+    Ok(())
 }

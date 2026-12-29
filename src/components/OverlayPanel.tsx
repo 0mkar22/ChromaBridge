@@ -24,6 +24,7 @@ interface OverlayPanelProps {
   config: OverlayConfig;
   assets: OverlayVisualAssets;
   presets: OverlayPresetMeta[];
+  activePresetId?: string | null;
   onChange: (next: OverlayConfig) => void;
   onPickPng: (slot: "landscape" | "portrait" | "logo") => void;
   onClearPng: (slot: "landscape" | "portrait" | "logo") => void;
@@ -77,6 +78,7 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({
   config,
   assets,
   presets,
+  activePresetId,
   onChange,
   onPickPng,
   onClearPng,
@@ -85,8 +87,11 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({
   onDeletePreset,
 }) => {
   const [presetName, setPresetName] = useState("");
-  const [selectedPresetId, setSelectedPresetId] = useState("");
+  const [localPresetId, setLocalPresetId] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const selectedPresetId =
+    activePresetId !== undefined ? activePresetId ?? "" : localPresetId;
+  const setSelectedPresetId = setLocalPresetId;
 
   const hasFrameActive =
     config.enableFrame &&

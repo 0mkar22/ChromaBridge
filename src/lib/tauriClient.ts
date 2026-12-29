@@ -1,13 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   AiVisionRefinement,
   AdaptiveProposal,
-  ApplyResult,
   AppSettings,
   BatchJobRequest,
   BatchProgressEvent,
@@ -17,6 +15,9 @@ import type {
   CameraPhotoLoadedEvent,
   CameraPhotoPrintedEvent,
   CameraPhotoSavedEvent,
+  ConnectTetherRequest,
+  CreateEventSessionRequest,
+  EventSession,
   FineTuneParams,
   FormatFilter,
   GradeSpec,
@@ -28,7 +29,6 @@ import type {
   OverlayAssetPreview,
   OverlayConfig,
   OverlayPresetMeta,
-  PhotoshopStatus,
   PreviewLutPayload,
   PrintExecutionReport,
   PrinterInfo,
@@ -42,7 +42,6 @@ import type {
   TetherCameraInfo,
   TetherSessionErrorEvent,
   TetherSessionStatus,
-  ConnectTetherRequest,
   ThumbnailPayload,
   UsbCameraDevice,
 } from "../types/chroma";
@@ -62,10 +61,6 @@ export const ALL_SUPPORTED_IMAGE_EXTENSIONS = [
 ];
 
 export const chromaApi = {
-  checkPhotoshopStatus: () => invoke<PhotoshopStatus>("check_photoshop_status"),
-
-  grabActiveCanvas: () => invoke<LoadedImagePayload>("grab_active_canvas"),
-
   loadLocalImage: (path: string) =>
     invoke<LoadedImagePayload>("load_local_image", { path }),
 
@@ -113,21 +108,6 @@ export const chromaApi = {
       grade,
       fineTune,
       overlay: overlay ?? null,
-    }),
-
-  applyToPhotoshop: (
-    grade: GradeSpec,
-    fineTune: FineTuneParams,
-    customLabel?: string,
-    includeNativeLayers?: boolean
-  ) =>
-    invoke<ApplyResult>("apply_to_photoshop", {
-      request: {
-        grade,
-        fineTune,
-        customLabel: customLabel ?? null,
-        includeNativeLayers: includeNativeLayers ?? null,
-      },
     }),
 
   refineAiVision: () =>
@@ -406,7 +386,23 @@ export const chromaApi = {
   openPrinterDriverProperties: (printerName: string) =>
     invoke<void>("open_printer_driver_properties", { printerName }),
 
-  // --- Shared Window & Dialog Helpers ---
+  // --- Feature 5: Event Session Manager ---
+
+  listEventSessions: () => invoke<EventSession[]>("list_event_sessions"),
+
+  createEventSession: (request: CreateEventSessionRequest) =>
+    invoke<EventSession>("create_event_session", { request }),
+
+  loadEventSession: (id: string) =>
+    invoke<EventSession>("load_event_session", { id }),
+
+  updateEventSession: (session: EventSession) =>
+    invoke<EventSession>("update_event_session", { session }),
+
+  deleteEventSession: (id: string) =>
+    invoke<void>("delete_event_session", { id }),
+
+  // --- Shared Dialog & Drag-Drop Helpers ---
 
   onBatchProgress: (
     handler: (ev: BatchProgressEvent) => void
@@ -414,10 +410,6 @@ export const chromaApi = {
     listen<BatchProgressEvent>("batch-progress", (event) =>
       handler(event.payload)
     ),
-
-  setAlwaysOnTop: async (pinned: boolean): Promise<void> => {
-    await getCurrentWindow().setAlwaysOnTop(pinned);
-  },
 
   pickImageFile: async (title: string): Promise<string | null> => {
     const selected = await open({

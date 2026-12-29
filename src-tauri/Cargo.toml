@@ -1,7 +1,7 @@
 [package]
 name = "chromabridge"
 version = "0.1.0"
-description = "Universal image-adaptive color grading, reference matching, and RAW batch companion for Adobe Photoshop"
+description = "Standalone image-adaptive color grading, live camera tethering, event overlay, and RAW batch workstation"
 authors = ["ChromaBridge"]
 edition = "2021"
 rust-version = "1.90"

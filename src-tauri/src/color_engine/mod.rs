@@ -206,7 +206,7 @@ impl RgbF32Image {
 }
 
 /// Real-time fine-tuning sliders shared identically between WebGL2 fragment shader and Rust 3D LUT baker.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FineTuneParams {
     /// Global blend strength 0.0..=1.0 (maps to 0..100% in UI)

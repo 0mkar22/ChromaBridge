@@ -8,11 +8,11 @@ import React, {
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Eye,
-  GripHorizontal,
+  FolderOpen,
   ImagePlus,
-  Maximize2,
-  Minimize2,
   Minus,
   MoveHorizontal,
   Plus,
@@ -21,11 +21,13 @@ import {
   Save,
   Sparkles,
   Video,
+  X,
 } from "lucide-react";
 import { WebGlLutRenderer } from "../lib/webglLutRenderer";
 import { LivePrintCluster } from "./LivePrintCluster";
 import type {
   Anchor9,
+  BatchFileItem,
   FineTuneParams,
   LiveFilmstripItem,
   LoadedImagePayload,
@@ -37,6 +39,7 @@ import type {
 
 interface LutPreviewCanvasProps {
   loadedImage: LoadedImagePayload | null;
+  activeSourcePath?: string | null;
   previewLut: PreviewLutPayload | null;
   fineTune: FineTuneParams;
   overlayConfig: OverlayConfig;
@@ -44,10 +47,15 @@ interface LutPreviewCanvasProps {
   liveFilmstrip: LiveFilmstripItem[];
   liveActive: boolean;
   activeLiveShotIndex: number | null;
+  folderName?: string | null;
+  folderItems?: BatchFileItem[];
+  folderThumbs?: Record<string, string>;
+  filmstripCollapsed: boolean;
+  onToggleFilmstripCollapsed: () => void;
+  onSelectFolderItem?: (path: string) => void;
+  onClearFolder?: () => void;
+  onOpenFolder?: () => void;
   isDragHovering: boolean;
-  isWideLayout: boolean;
-  stackedHeight: number;
-  isExpanded: boolean;
   quickPrintJob?: PrintJobConfig;
   busyQuickPrinting?: boolean;
   onChangeQuickPrintJob?: (next: PrintJobConfig) => void;
@@ -55,8 +63,6 @@ interface LutPreviewCanvasProps {
   onPreviewPrintActiveLiveShot?: (job: PrintJobConfig) => void;
   onOpenLastPrintPreview?: (job: PrintJobConfig) => void;
   onStatusToast?: (msg: string, isError?: boolean) => void;
-  onResizeStackedHeight: (nextHeight: number) => void;
-  onToggleExpand: () => void;
   onBrowseImage: () => void;
   onLoadSampleChart: () => void;
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
@@ -119,6 +125,7 @@ function computeAnchorPos(
 
 export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   loadedImage,
+  activeSourcePath = null,
   previewLut,
   fineTune,
   overlayConfig,
@@ -126,10 +133,15 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   liveFilmstrip,
   liveActive,
   activeLiveShotIndex,
+  folderName = null,
+  folderItems = [],
+  folderThumbs = {},
+  filmstripCollapsed,
+  onToggleFilmstripCollapsed,
+  onSelectFolderItem,
+  onClearFolder,
+  onOpenFolder,
   isDragHovering,
-  isWideLayout,
-  stackedHeight,
-  isExpanded,
   quickPrintJob,
   busyQuickPrinting = false,
   onChangeQuickPrintJob,
@@ -137,8 +149,6 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   onPreviewPrintActiveLiveShot,
   onOpenLastPrintPreview,
   onStatusToast,
-  onResizeStackedHeight,
-  onToggleExpand,
   onBrowseImage,
   onLoadSampleChart,
   onSelectLiveShot,
@@ -152,7 +162,9 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
 
   const [splitPos, setSplitPos] = useState<number>(0.5);
   const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
-  const [isResizingStage, setIsResizingStage] = useState<boolean>(false);
+  const [filmstripSource, setFilmstripSource] = useState<"live" | "folder">(
+    "folder"
+  );
   const [holdBefore, setHoldBefore] = useState<boolean>(false);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [imageReadySeq, setImageReadySeq] = useState<number>(0);
@@ -440,25 +452,6 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     };
   }, [isPanning, clampPan]);
 
-  useEffect(() => {
-    if (!isResizingStage) return;
-    const onMove = (e: PointerEvent) => {
-      const stage = stageRef.current;
-      if (!stage) return;
-      const top = stage.getBoundingClientRect().top;
-      const maxAllowed = Math.max(260, window.innerHeight - 210);
-      const next = Math.min(maxAllowed, Math.max(200, e.clientY - top));
-      onResizeStackedHeight(next);
-    };
-    const onUp = () => setIsResizingStage(false);
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-  }, [isResizingStage, onResizeStackedHeight]);
-
   const handleDoubleClickImage = (e: React.MouseEvent) => {
     if (!loadedImage || !stageRef.current) return;
     if (zoom > 1.01) {
@@ -570,26 +563,30 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     return { framePreview, logoBox, qrBox };
   }, [loadedImage, fittedSize, overlayConfig, overlayAssets]);
 
-  const fillAvailableSpace = isWideLayout || isExpanded;
-  const showLiveStrip = liveActive || liveFilmstrip.length > 0;
+  const hasLiveStrip = liveActive || liveFilmstrip.length > 0;
+  const hasFolderStrip = folderItems.length > 0;
+  const showBottomStrip = hasLiveStrip || hasFolderStrip;
+  const effectiveStripMode: "live" | "folder" =
+    hasLiveStrip && hasFolderStrip
+      ? filmstripSource
+      : hasLiveStrip
+      ? "live"
+      : "folder";
   const isZoomedOrPanMode = zoom > 1.005 || spacePressed;
 
+  useEffect(() => {
+    if (liveActive || liveFilmstrip.length > 0) {
+      setFilmstripSource("live");
+    } else if (folderItems.length > 0) {
+      setFilmstripSource("folder");
+    }
+  }, [liveActive, liveFilmstrip.length, folderItems.length]);
+
   return (
-    <section
-      className={`bg-[#141414] flex flex-col min-w-0 ${
-        fillAvailableSpace
-          ? "flex-1 min-h-0 h-full"
-          : "border-b border-[#333333] shrink-0"
-      }`}
-    >
+    <section className="bg-[#141414] flex flex-col min-w-0 flex-1 min-h-0 h-full">
       <div
         ref={stageRef}
-        style={
-          fillAvailableSpace ? undefined : { height: `${stackedHeight}px` }
-        }
-        className={`relative flex items-center justify-center w-full p-2 overflow-hidden select-none transition-colors ${
-          fillAvailableSpace ? "flex-1 min-h-0" : ""
-        } ${
+        className={`relative flex items-center justify-center w-full p-3 overflow-hidden select-none transition-colors flex-1 min-h-0 ${
           isDragHovering
             ? "bg-[#2680eb]/10 ring-2 ring-inset ring-[#2680eb]"
             : ""
@@ -720,31 +717,42 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
         </div>
 
         {!loadedImage && (
-          <div className="flex flex-col items-center justify-center text-center px-5 py-4 gap-2.5">
-            <div className="w-10 h-10 rounded-md bg-[#232323] border border-[#383838] flex items-center justify-center text-[#a6a6a6]">
+          <div className="flex flex-col items-center justify-center text-center px-6 py-6 gap-3 max-w-[440px]">
+            <div className="w-11 h-11 rounded-md bg-[#232323] border border-[#3a3a3a] flex items-center justify-center text-[#75b8ff] shadow-[0_6px_18px_rgba(0,0,0,0.45)]">
               <ImagePlus className="w-5 h-5" />
             </div>
-            <div className="space-y-0.5">
-              <p className="text-[13px] font-medium text-[#e6e6e6]">
-                Grab Photoshop Canvas or Drop Photo / RAW
+            <div className="space-y-1">
+              <p className="text-[14px] font-semibold text-[#ededed]">
+                Open a Photo, Folder, or Camera RAW
               </p>
-              <p className="text-[11px] text-[#9e9e9e]">
-                Supports PSD sync, Live Camera Tether, CR2/CR3/NEF/ARW/DNG, or
-                Ctrl+V
+              <p className="text-[11.5px] text-[#a4a4a4] leading-relaxed">
+                Drop CR2, CR3, NEF, ARW, DNG, JPEG, PNG, or TIFF onto the
+                stage, paste with Ctrl+V, or connect a camera in Live Capture.
               </p>
             </div>
             <div className="flex items-center gap-2 mt-1">
               <button
                 type="button"
                 onClick={onBrowseImage}
-                className="px-3 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] border border-[#444444] text-[11.5px] text-[#ebebeb] cursor-pointer"
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white font-medium text-[11.5px] cursor-pointer shadow-[0_2px_8px_rgba(0,0,0,0.4)]"
               >
-                Browse File
+                <ImagePlus className="w-3.5 h-3.5" />
+                <span>Open Photo</span>
               </button>
+              {onOpenFolder && (
+                <button
+                  type="button"
+                  onClick={onOpenFolder}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] border border-[#444444] text-[11.5px] text-[#ebebeb] cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#f5be7d]" />
+                  <span>Open Folder</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onLoadSampleChart}
-                className="flex items-center gap-1 px-3 py-1.5 rounded bg-[#222222] hover:bg-[#303030] border border-[#3a3a3a] text-[11.5px] text-[#c4c4c4] cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#222222] hover:bg-[#303030] border border-[#3a3a3a] text-[11.5px] text-[#cccccc] cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5 text-[#e68619]" />
                 <span>Test Chart</span>
@@ -762,21 +770,16 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
         {loadedImage && (
           <>
             {/* Top-left metadata pill */}
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141414]/90 border border-[#363636] text-[10.5px] text-[#d6d6d6] pointer-events-none max-w-[58%] z-20">
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#141414]/92 border border-[#363636] text-[11px] text-[#dcdcdc] pointer-events-none max-w-[58%] z-20">
               {loadedImage.sourceIsRaw && (
                 <span className="px-1 rounded-xs bg-[#e68619] text-[#141414] font-bold tracking-tight">
                   RAW
                 </span>
               )}
-              {loadedImage.sourceIsPs && (
-                <span className="px-1 rounded-xs bg-[#2680eb] text-white font-semibold">
-                  PS
-                </span>
-              )}
               <span className="truncate font-medium">
                 {loadedImage.sourceLabel}
               </span>
-              <span className="text-[#9e9e9e] tabular-nums shrink-0">
+              <span className="text-[#a4a4a4] tabular-nums shrink-0">
                 {loadedImage.origWidth}×{loadedImage.origHeight}
               </span>
             </div>
@@ -803,34 +806,15 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 onPointerUp={() => setHoldBefore(false)}
                 onPointerLeave={() => setHoldBefore(false)}
                 title="Hold to view full ungraded original (hides LUT, sharpening & overlays)"
-                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
                   holdBefore
                     ? "bg-[#2680eb] border-[#3892ff] text-white"
-                    : "bg-[#141414]/90 border-[#3a3a3a] text-[#d2d2d2] hover:border-[#5a5a5a]"
+                    : "bg-[#141414]/92 border-[#3a3a3a] text-[#d8d8d8] hover:border-[#5a5a5a]"
                 }`}
               >
-                <Eye className="w-3 h-3" />
+                <Eye className="w-3.5 h-3.5" />
                 <span>{holdBefore ? "Original" : "Compare"}</span>
               </button>
-
-              {!isWideLayout && (
-                <button
-                  type="button"
-                  onClick={onToggleExpand}
-                  title={
-                    isExpanded
-                      ? "Restore grading controls below preview"
-                      : "Expand preview image to full window height"
-                  }
-                  className="p-1 rounded bg-[#141414]/90 border border-[#3a3a3a] hover:border-[#5a5a5a] text-[#d2d2d2] cursor-pointer"
-                >
-                  {isExpanded ? (
-                    <Minimize2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <Maximize2 className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              )}
             </div>
 
             {/* Bottom HUD: Before/Split% | Optional Live Cam Direct Print | Floating Zoom HUD + Active Grade */}
@@ -930,121 +914,217 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
         )}
       </div>
 
-      {/* Structured warnings from Photoshop document color mode / bit depth */}
+      {/* Image color-space or decode warnings */}
       {loadedImage && loadedImage.warnings.length > 0 && (
-        <div className="px-2.5 py-1 bg-[#2b2216] border-t border-[#4d391d] flex items-start gap-1.5 text-[10.5px] text-[#f2be7e] shrink-0">
+        <div className="px-3 py-1 bg-[#2b2216] border-t border-[#4d391d] flex items-start gap-1.5 text-[10.5px] text-[#f2be7e] shrink-0">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#e68619]" />
           <span className="leading-snug">{loadedImage.warnings[0]}</span>
         </div>
       )}
 
-      {/* Live Capture Session Filmstrip with Quick-Save & Quick-Print per thumbnail */}
-      {showLiveStrip && (
-        <div className="px-2.5 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1">
-          <div className="flex items-center justify-between text-[10px] text-[#a8a8a8]">
-            <span className="font-medium text-[#d4d4d4]">
-              Live Capture Filmstrip ({liveFilmstrip.length})
-            </span>
-            <span>
-              {liveFilmstrip.length === 0
-                ? "Waiting for camera shutter..."
-                : "Click shot to inspect · Quick-Print icon on right"}
-            </span>
-          </div>
+      {/* Collapsible Bottom Workstation Filmstrip (Live Capture Shots & Opened Folder Photos) */}
+      {showBottomStrip && (
+        <div className="bg-[#191919] border-t border-[#2f2f2f] shrink-0">
+          <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[#b0b0b0]">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={onToggleFilmstripCollapsed}
+                className="flex items-center gap-1.5 font-medium text-[#e0e0e0] hover:text-white cursor-pointer"
+              >
+                {filmstripCollapsed ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-[#9a9a9a]" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a]" />
+                )}
+                <span className="tabular-nums">
+                  {effectiveStripMode === "live"
+                    ? `Live Capture Filmstrip (${liveFilmstrip.length})`
+                    : `${folderName ?? "Folder"} (${folderItems.length})`}
+                </span>
+              </button>
 
-          {liveFilmstrip.length > 0 && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              {liveFilmstrip.map((shot) => {
-                const selected = activeLiveShotIndex === shot.shotIndex;
-                return (
-                  <div
-                    key={`${shot.shotIndex}-${shot.sourcePath}`}
-                    className={`relative group shrink-0 w-[84px] h-[60px] rounded overflow-hidden border bg-[#111111] ${
-                      selected
-                        ? "border-[#2680eb] ring-1 ring-[#2680eb]"
-                        : "border-[#363636] hover:border-[#555555]"
+              {hasLiveStrip && hasFolderStrip && (
+                <div className="flex items-center gap-1 ml-1 p-0.5 rounded bg-[#121212] border border-[#303030]">
+                  <button
+                    type="button"
+                    onClick={() => setFilmstripSource("live")}
+                    className={`px-2 py-0.5 rounded text-[10px] cursor-pointer ${
+                      effectiveStripMode === "live"
+                        ? "bg-[#2680eb] text-white font-medium"
+                        : "text-[#a4a4a4] hover:text-white"
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectLiveShot(shot)}
-                      title={`#${shot.shotIndex} ${shot.fileName}`}
-                      className="w-full h-full block cursor-pointer"
+                    Live ({liveFilmstrip.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilmstripSource("folder")}
+                    className={`px-2 py-0.5 rounded text-[10px] cursor-pointer ${
+                      effectiveStripMode === "folder"
+                        ? "bg-[#2680eb] text-white font-medium"
+                        : "text-[#a4a4a4] hover:text-white"
+                    }`}
+                  >
+                    Folder ({folderItems.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="hidden sm:inline text-[#9c9c9c]">
+                {effectiveStripMode === "live"
+                  ? liveFilmstrip.length === 0
+                    ? "Waiting for camera shutter..."
+                    : "Click thumbnail to inspect · Printer icon to print"
+                  : "Click any photo or RAW to load onto Center Stage"}
+              </span>
+
+              {effectiveStripMode === "folder" && onClearFolder && (
+                <button
+                  type="button"
+                  onClick={onClearFolder}
+                  title="Close folder filmstrip"
+                  className="p-0.5 rounded hover:bg-[#2d2d2d] text-[#9a9a9a] hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleFilmstripCollapsed}
+                className="px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#303030] border border-[#353535] text-[10px] text-[#d2d2d2] cursor-pointer"
+              >
+                {filmstripCollapsed ? "Show" : "Hide"}
+              </button>
+            </div>
+          </div>
+
+          {!filmstripCollapsed &&
+            effectiveStripMode === "live" &&
+            liveFilmstrip.length > 0 && (
+              <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
+                {liveFilmstrip.map((shot) => {
+                  const selected = activeLiveShotIndex === shot.shotIndex;
+                  return (
+                    <div
+                      key={`${shot.shotIndex}-${shot.sourcePath}`}
+                      className={`relative group shrink-0 w-[92px] h-[64px] rounded overflow-hidden border bg-[#111111] ${
+                        selected
+                          ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                          : "border-[#363636] hover:border-[#555555]"
+                      }`}
                     >
-                      <img
-                        src={shot.thumbDataUrl}
-                        alt={shot.fileName}
-                        className="w-full h-full object-cover block"
-                      />
-                    </button>
-
-                    <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
-                      #{String(shot.shotIndex).padStart(3, "0")}
-                    </span>
-
-                    {shot.isRaw && (
-                      <span className="absolute bottom-0.5 left-0.5 px-1 rounded-xs bg-[#e68619] text-[#141414] text-[8px] font-bold pointer-events-none">
-                        RAW
-                      </span>
-                    )}
-
-                    {/* Saved / Pending badge */}
-                    {shot.status === "saved" ? (
-                      <span
-                        title={
-                          shot.printed ? "Saved & Printed" : "Saved to Output"
-                        }
-                        className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-xs bg-[#1e4735]/90 text-[#89f0c2] text-[8px] flex items-center gap-0.5 pointer-events-none"
+                      <button
+                        type="button"
+                        onClick={() => onSelectLiveShot(shot)}
+                        title={`#${shot.shotIndex} ${shot.fileName}`}
+                        className="w-full h-full block cursor-pointer"
                       >
-                        <Check className="w-2.5 h-2.5" />
-                        {shot.printed ? "PRT" : "OK"}
+                        <img
+                          src={shot.thumbDataUrl}
+                          alt={shot.fileName}
+                          className="w-full h-full object-cover block"
+                        />
+                      </button>
+
+                      <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
+                        #{String(shot.shotIndex).padStart(3, "0")}
                       </span>
-                    ) : shot.status === "pending" ? (
+
+                      {shot.isRaw && (
+                        <span className="absolute bottom-0.5 left-0.5 px-1 rounded-xs bg-[#e68619] text-[#141414] text-[8px] font-bold pointer-events-none">
+                          RAW
+                        </span>
+                      )}
+
+                      {shot.status === "saved" ? (
+                        <span
+                          title={
+                            shot.printed ? "Saved & Printed" : "Saved to Output"
+                          }
+                          className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-xs bg-[#1e4735]/90 text-[#89f0c2] text-[8px] flex items-center gap-0.5 pointer-events-none"
+                        >
+                          <Check className="w-2.5 h-2.5" />
+                          {shot.printed ? "PRT" : "OK"}
+                        </span>
+                      ) : shot.status === "pending" ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSaveLiveShot(shot);
+                          }}
+                          title="Save this Preview-First shot now"
+                          className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[8.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Save className="w-2.5 h-2.5" />
+                          <span>Save</span>
+                        </button>
+                      ) : null}
+
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSaveLiveShot(shot);
+                          onQuickPrintLiveShot(shot);
                         }}
-                        title="Save this Preview-First shot now"
-                        className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[8.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                        title={`Print #${shot.shotIndex} (${shot.fileName})`}
+                        className="absolute top-0.5 right-0.5 p-1 rounded bg-black/80 hover:bg-[#2680eb] text-[#e6e6e6] hover:text-white opacity-85 group-hover:opacity-100 transition-colors cursor-pointer"
                       >
-                        <Save className="w-2.5 h-2.5" />
-                        <span>Save</span>
+                        <Printer className="w-2.5 h-2.5" />
                       </button>
-                    ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
-                    {/* Quick-Print Icon Button on every thumbnail */}
+          {!filmstripCollapsed &&
+            effectiveStripMode === "folder" &&
+            folderItems.length > 0 && (
+              <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
+                {folderItems.map((item) => {
+                  const selected = activeSourcePath === item.path;
+                  const thumb = folderThumbs[item.path];
+                  return (
                     <button
+                      key={item.path}
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onQuickPrintLiveShot(shot);
-                      }}
-                      title={`Print #${shot.shotIndex} (${shot.fileName})`}
-                      className="absolute top-0.5 right-0.5 p-1 rounded bg-black/80 hover:bg-[#2680eb] text-[#e6e6e6] hover:text-white opacity-85 group-hover:opacity-100 transition-colors cursor-pointer"
+                      onClick={() => onSelectFolderItem?.(item.path)}
+                      title={item.fileName}
+                      className={`relative shrink-0 w-[92px] h-[64px] rounded overflow-hidden border bg-[#111111] text-left cursor-pointer ${
+                        selected
+                          ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                          : "border-[#363636] hover:border-[#585858]"
+                      }`}
                     >
-                      <Printer className="w-2.5 h-2.5" />
+                      {thumb ? (
+                        <img
+                          src={thumb}
+                          alt={item.fileName}
+                          className="w-full h-full object-cover block"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center px-1 text-[9.5px] text-[#8f8f8f] truncate">
+                          {item.fileName}
+                        </div>
+                      )}
+                      {item.isRaw && (
+                        <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-[#e68619] text-[#141414] text-[8px] font-bold pointer-events-none">
+                          RAW
+                        </span>
+                      )}
+                      <span className="absolute inset-x-0 bottom-0 px-1 py-0.5 bg-black/72 text-[8.5px] text-[#e2e2e2] truncate pointer-events-none">
+                        {item.fileName}
+                      </span>
                     </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Draggable bottom resize bar in compact stacked mode */}
-      {!isWideLayout && !isExpanded && (
-        <div
-          onPointerDown={(e) => {
-            e.preventDefault();
-            setIsResizingStage(true);
-          }}
-          title="Drag vertically to resize image preview"
-          className="h-2.5 bg-[#1c1c1c] hover:bg-[#2a2a2a] border-t border-[#2c2c2c] flex items-center justify-center cursor-ns-resize shrink-0 text-[#757575] hover:text-[#bdbdbd] transition-colors"
-        >
-          <GripHorizontal className="w-3.5 h-3" />
+                  );
+                })}
+              </div>
+            )}
         </div>
       )}
     </section>

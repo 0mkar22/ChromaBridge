@@ -23,6 +23,7 @@ import type {
 } from "../types/chroma";
 
 interface BatchTabProps {
+  externalSourceDir?: string | null;
   fineTune: FineTuneParams;
   activeAdaptiveStyle: AdaptiveStyle;
   adaptiveSkinProtection: number;
@@ -38,6 +39,7 @@ interface BatchTabProps {
 }
 
 export const BatchTab: React.FC<BatchTabProps> = ({
+  externalSourceDir,
   fineTune,
   activeAdaptiveStyle,
   adaptiveSkinProtection,
@@ -51,7 +53,7 @@ export const BatchTab: React.FC<BatchTabProps> = ({
   onSpotCheckFile,
   onStatusToast,
 }) => {
-  const [sourceDir, setSourceDir] = useState<string>("");
+  const [sourceDir, setSourceDir] = useState<string>(externalSourceDir ?? "");
   const [customOutputDir, setCustomOutputDir] = useState<string>("");
   const [filter, setFilter] = useState<FormatFilter>("all");
   const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(false);
@@ -81,6 +83,16 @@ export const BatchTab: React.FC<BatchTabProps> = ({
   useEffect(() => {
     setBatchAdaptiveStyle(activeAdaptiveStyle);
   }, [activeAdaptiveStyle]);
+
+  // Sync external folder opened from Top Bar "Open Folder" action
+  useEffect(() => {
+    if (externalSourceDir && externalSourceDir !== sourceDir) {
+      setThumbs({});
+      setSummary(null);
+      setProgress(null);
+      setSourceDir(externalSourceDir);
+    }
+  }, [externalSourceDir]);
 
   // Listen to throttled `batch-progress` Tauri events
   useEffect(() => {

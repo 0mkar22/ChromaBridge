@@ -13,7 +13,7 @@ fn sanitize_unit(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// 3D Look-Up Table stored in Adobe `.cube` / WebGL2 `TEXTURE_3D` order:
+/// 3D Look-Up Table stored in standard `.cube` / WebGL2 `TEXTURE_3D` order:
 /// `R` varies fastest (`0..size`), `G` middle (`0..size`), `B` slowest (`0..size`).
 /// Index formula: `(b * size + g) * size + r`.
 #[derive(Clone, Debug)]
@@ -65,8 +65,7 @@ impl Lut3D {
         Self { size, data }
     }
 
-    /// Bakes `FineTuneParams` onto this base LUT.
-    /// Set `bake_intensity = false` when Photoshop's LayerSet opacity will carry the `intensity` slider!
+    /// Bakes `FineTuneParams` onto this base LUT (`bake_intensity = true` blends toward identity by `ft.intensity`).
     pub fn bake_with_fine_tune(&self, ft: &FineTuneParams, bake_intensity: bool) -> Self {
         let size = self.size;
         let denom = (size - 1) as f32;

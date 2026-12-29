@@ -1,124 +1,304 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  Camera,
+  Aperture,
+  Calendar,
+  Check,
+  ChevronDown,
   FolderOpen,
-  Pin,
+  ImagePlus,
+  Plus,
   Printer,
-  RefreshCw,
   Settings,
+  Trash2,
 } from "lucide-react";
-import type { PhotoshopStatus } from "../types/chroma";
+import type { EventSession, WorkspaceTab } from "../types/chroma";
 
 interface TopToolbarProps {
-  psStatus: PhotoshopStatus;
-  busyGrabbing: boolean;
-  alwaysOnTop: boolean;
+  activeTab: WorkspaceTab;
+  onSelectTab: (tab: WorkspaceTab) => void;
+  liveStreamActive: boolean;
   canPrint: boolean;
-  onRefreshPs: () => void;
-  onGrabCanvas: () => void;
-  onOpenLocalFile: () => void;
+  sessions: EventSession[];
+  activeSession: EventSession | null;
+  onSelectSession: (id: string | null) => void;
+  onOpenNewSessionModal: () => void;
+  onDeleteSession: (id: string) => void;
+  onOpenPhoto: () => void;
+  onOpenFolder: () => void;
   onOpenPrint: () => void;
-  onTogglePin: () => void;
   onOpenSettings: () => void;
 }
 
+const MODE_TABS: Array<{ key: WorkspaceTab; label: string }> = [
+  { key: "edit", label: "Edit" },
+  { key: "reference", label: "Reference Match" },
+  { key: "live", label: "Live Capture" },
+  { key: "batch", label: "Batch" },
+];
+
 export const TopToolbar: React.FC<TopToolbarProps> = ({
-  psStatus,
-  busyGrabbing,
-  alwaysOnTop,
+  activeTab,
+  onSelectTab,
+  liveStreamActive,
   canPrint,
-  onRefreshPs,
-  onGrabCanvas,
-  onOpenLocalFile,
+  sessions,
+  activeSession,
+  onSelectSession,
+  onOpenNewSessionModal,
+  onDeleteSession,
+  onOpenPhoto,
+  onOpenFolder,
   onOpenPrint,
-  onTogglePin,
   onOpenSettings,
 }) => {
-  const statusDotColor = psStatus.running
-    ? psStatus.hasDocument
-      ? "bg-[#2d9d78]"
-      : "bg-[#e68619]"
-    : "bg-[#6e6e6e]";
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
-  const statusText = psStatus.running
-    ? psStatus.hasDocument
-      ? `PS ${psStatus.version?.split(".")[0] ?? ""} · ${psStatus.docName ?? "Active Doc"}`
-      : `PS ${psStatus.version?.split(".")[0] ?? ""} · No Doc`
-    : "Standalone Mode";
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
 
   return (
-    <header className="flex items-center justify-between gap-1.5 px-2.5 py-2 bg-[#232323] border-b border-[#333333] shrink-0">
-      <button
-        type="button"
-        onClick={onRefreshPs}
-        title="Click to refresh Adobe Photoshop connection status"
-        className="flex items-center gap-1.5 min-w-0 px-2 py-1 rounded bg-[#191919] border border-[#333333] hover:border-[#4a4a4a] text-left transition-colors cursor-pointer"
-      >
-        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
-        <span className="truncate text-[11px] text-[#d6d6d6] font-medium max-w-[112px]">
-          {statusText}
-        </span>
-      </button>
+    <header className="h-[48px] flex items-center justify-between gap-2.5 px-3 bg-[#212121] border-b border-[#333333] shrink-0 select-none">
+      {/* Left: Brand + Event Workspace Switcher + Open Photo / Open Folder */}
+      <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 pr-1.5 border-r border-[#333333] shrink-0">
+          <div className="w-6 h-6 rounded bg-[#2680eb]/20 border border-[#2680eb]/60 flex items-center justify-center text-[#75b8ff]">
+            <Aperture className="w-3.5 h-3.5" />
+          </div>
+          <span className="text-[12.5px] font-semibold tracking-tight text-[#f0f0f0] hidden xl:inline">
+            ChromaBridge
+          </span>
+        </div>
 
-      <div className="flex items-center gap-1 shrink-0">
-        <button
-          type="button"
-          onClick={onGrabCanvas}
-          disabled={busyGrabbing}
-          title="Export flattened sRGB proxy from the active Photoshop document"
-          className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-50 text-white font-medium text-[11px] transition-colors cursor-pointer"
-        >
-          {busyGrabbing ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Camera className="w-3.5 h-3.5" />
+        {/* Event Session Switcher Dropdown */}
+        <div ref={menuRef} className="relative flex items-center gap-1 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMenuOpen((o) => !o)}
+            title="Switch active Event Workspace (restores Output Folder, Look, Frame/QR, Printer & Print Counter)"
+            className="flex items-center gap-1.5 min-w-0 max-w-[235px] px-2.5 py-1.5 rounded bg-[#171717] hover:bg-[#1d1d1d] border border-[#373737] hover:border-[#4d4d4d] text-left transition-colors cursor-pointer"
+          >
+            <Calendar className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
+            <span className="truncate text-[11.5px] font-medium text-[#ebebeb]">
+              {activeSession ? activeSession.name : "No Active Event"}
+            </span>
+            {activeSession && (
+              <span
+                title={`${activeSession.printCount} prints recorded in this event`}
+                className="px-1.5 py-0.5 rounded bg-[#183b2c] border border-[#2a694e] text-[10px] font-semibold text-[#89f0c2] tabular-nums shrink-0"
+              >
+                {activeSession.printCount} prt
+              </span>
+            )}
+            <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a] shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenNewSessionModal}
+            title="Create a new Event Session Workspace"
+            className="flex items-center gap-1 px-2 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] border border-[#3f3f3f] text-[11px] font-medium text-[#e6e6e6] shrink-0 transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#75b8ff]" />
+            <span className="hidden lg:inline">New Event</span>
+          </button>
+
+          {menuOpen && (
+            <div className="absolute left-0 top-full mt-1.5 w-[310px] bg-[#222222] border border-[#3e3e3e] rounded-md shadow-[0_14px_36px_rgba(0,0,0,0.68)] z-50 overflow-hidden">
+              <div className="px-3 py-2 bg-[#1a1a1a] border-b border-[#303030] flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#dcdcdc]">
+                  Event Workspaces ({sessions.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenNewSessionModal();
+                  }}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[10.5px] font-semibold cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>New Event</span>
+                </button>
+              </div>
+
+              <div className="max-h-[280px] overflow-y-auto divide-y divide-[#2c2c2c]">
+                {sessions.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-[11px] text-[#a0a0a0]">
+                    No saved events yet. Create an event to remember output
+                    folders, looks, QR links, and print counts.
+                  </div>
+                ) : (
+                  sessions.map((ev) => {
+                    const isCurrent = activeSession?.id === ev.id;
+                    return (
+                      <div
+                        key={ev.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 transition-colors ${
+                          isCurrent
+                            ? "bg-[#2680eb]/18"
+                            : "hover:bg-[#2a2a2a]"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSelectSession(ev.id);
+                          }}
+                          className="flex-1 min-w-0 text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            {isCurrent && (
+                              <Check className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
+                            )}
+                            <span className="text-[11.5px] font-semibold text-[#f0f0f0] truncate">
+                              {ev.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 mt-0.5 text-[10px] text-[#a8a8a8] tabular-nums">
+                            <span>{ev.date}</span>
+                            <span>·</span>
+                            <span className="text-[#89f0c2]">
+                              {ev.printCount} prints
+                            </span>
+                            {ev.selectedPrinter && (
+                              <>
+                                <span>·</span>
+                                <span className="truncate">
+                                  {ev.selectedPrinter}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(ev.id);
+                          }}
+                          title={`Delete "${ev.name}"`}
+                          className="p-1.5 rounded hover:bg-[#3d2326] text-[#a0a0a0] hover:text-[#ff9499] shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {activeSession && (
+                <div className="px-3 py-1.5 bg-[#1a1a1a] border-t border-[#303030]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSelectSession(null);
+                    }}
+                    className="w-full text-left text-[10.5px] text-[#b0b0b0] hover:text-white py-0.5 cursor-pointer"
+                  >
+                    Detach from active event (free-edit mode)
+                  </button>
+                </div>
+              )}
+            </div>
           )}
-          <span>Grab Canvas</span>
+        </div>
+
+        <div className="h-5 w-px bg-[#333333] mx-0.5 shrink-0" />
+
+        {/* File Open Buttons */}
+        <button
+          type="button"
+          onClick={onOpenPhoto}
+          title="Open single Photo or Camera RAW (.CR2, .CR3, .NEF, .ARW, .DNG, .JPG, .PNG, .TIF)"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#373737] border border-[#3d3d3d] text-[11.5px] font-medium text-[#ebebeb] shrink-0 transition-colors cursor-pointer"
+        >
+          <ImagePlus className="w-3.5 h-3.5 text-[#75b8ff]" />
+          <span>Open Photo</span>
         </button>
 
         <button
           type="button"
-          onClick={onOpenLocalFile}
-          title="Open local photo or Camera RAW (.CR2, .CR3, .NEF, .ARW, .DNG, .JPG, .PNG, .TIF)"
-          className="p-1.5 rounded bg-[#2c2c2c] hover:bg-[#383838] border border-[#3a3a3a] text-[#dcdcdc] transition-colors cursor-pointer"
+          onClick={onOpenFolder}
+          title="Open a photo or RAW folder into the filmstrip & Batch workspace"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#373737] border border-[#3d3d3d] text-[11.5px] font-medium text-[#ebebeb] shrink-0 transition-colors cursor-pointer"
         >
-          <FolderOpen className="w-3.5 h-3.5" />
+          <FolderOpen className="w-3.5 h-3.5 text-[#f5be7d]" />
+          <span>Open Folder</span>
         </button>
+      </div>
 
+      {/* Center: 4 Workstation Mode Tabs */}
+      <nav
+        aria-label="Workstation Modes"
+        className="flex items-center gap-1 p-1 rounded-md bg-[#161616] border border-[#303030] shrink-0"
+      >
+        {MODE_TABS.map(({ key, label }) => {
+          const active = activeTab === key;
+          const showLiveDot = key === "live" && liveStreamActive;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => onSelectTab(key)}
+              className={`px-3 py-1 rounded text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+                active
+                  ? "bg-[#2680eb] text-white shadow-[0_1px_3px_rgba(0,0,0,0.45)]"
+                  : "text-[#b4b4b4] hover:text-[#f0f0f0] hover:bg-[#242424]"
+              }`}
+            >
+              {showLiveDot && (
+                <span
+                  className={`w-1.5 h-1.5 rounded-full animate-pulse shrink-0 ${
+                    active ? "bg-[#a2ffd2]" : "bg-[#2d9d78]"
+                  }`}
+                />
+              )}
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Right: Quick Print & Workstation Preferences */}
+      <div className="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
           disabled={!canPrint}
           onClick={onOpenPrint}
           title="Direct Print active photo (4×6, 5×7, 6×8, A4, Letter with Frame & QR)"
-          className="p-1.5 rounded bg-[#2c2c2c] hover:bg-[#383838] disabled:opacity-40 border border-[#3a3a3a] text-[#dcdcdc] transition-colors cursor-pointer"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] disabled:opacity-40 border border-[#3d3d3d] text-[11.5px] font-medium text-[#ebebeb] transition-colors cursor-pointer"
         >
-          <Printer className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={onTogglePin}
-          title={
-            alwaysOnTop
-              ? "Pinned Always-on-Top alongside Photoshop (click to unpin)"
-              : "Pin window Always-on-Top alongside Photoshop"
-          }
-          className={`p-1.5 rounded border transition-colors cursor-pointer ${
-            alwaysOnTop
-              ? "bg-[#2680eb]/25 border-[#2680eb] text-[#6cb2ff]"
-              : "bg-[#2c2c2c] hover:bg-[#383838] border-[#3a3a3a] text-[#b8b8b8]"
-          }`}
-        >
-          <Pin className="w-3.5 h-3.5" />
+          <Printer className="w-3.5 h-3.5 text-[#89f0c2]" />
+          <span className="hidden xl:inline">Print</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenSettings}
-          title="ChromaBridge Settings (AI Vision Key, RAW Thread Pool, Photoshop Options)"
-          className="p-1.5 rounded bg-[#2c2c2c] hover:bg-[#383838] border border-[#3a3a3a] text-[#b8b8b8] transition-colors cursor-pointer"
+          title="Workstation Preferences (Optional AI Scene Vision Key & RAW Thread Pool)"
+          className="p-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] border border-[#3d3d3d] text-[#c8c8c8] hover:text-white transition-colors cursor-pointer"
         >
-          <Settings className="w-3.5 h-3.5" />
+          <Settings className="w-4 h-4" />
         </button>
       </div>
     </header>

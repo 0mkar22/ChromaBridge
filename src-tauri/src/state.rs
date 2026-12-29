@@ -4,7 +4,6 @@ use crate::color_engine::analyzer::ImageDiagnostics;
 use crate::color_engine::live_smoother::LiveLightingSmoother;
 use crate::color_engine::reference_match::ReferenceStats;
 use crate::color_engine::RgbF32Image;
-use crate::photoshop_bridge::ExportedProxyInfo;
 use crate::tether::TetherSessionHandle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -16,7 +15,6 @@ use std::sync::{Arc, Mutex};
 pub struct AppSettings {
     pub gemini_api_key: String,
     pub raw_concurrency: usize,
-    pub include_native_ps_layers: bool,
     pub last_live_watch_dir: String,
     pub last_live_output_dir: String,
     pub last_printer_name: String,
@@ -24,6 +22,7 @@ pub struct AppSettings {
     pub last_camera_label: String,
     pub last_camera_resolution: String,
     pub last_tether_camera_id: String,
+    pub last_event_session_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -34,7 +33,6 @@ impl Default for AppSettings {
         Self {
             gemini_api_key: String::new(),
             raw_concurrency: (cpus / 2).clamp(2, 8),
-            include_native_ps_layers: false,
             last_live_watch_dir: String::new(),
             last_live_output_dir: String::new(),
             last_printer_name: String::new(),
@@ -42,6 +40,7 @@ impl Default for AppSettings {
             last_camera_label: String::new(),
             last_camera_resolution: "auto".to_string(),
             last_tether_camera_id: String::new(),
+            last_event_session_id: None,
         }
     }
 }
@@ -71,7 +70,6 @@ impl AppSettings {
 pub struct CachedTargetImage {
     pub source_label: String,
     pub source_path: Option<String>,
-    pub source_is_ps: bool,
     pub source_is_raw: bool,
     pub orig_width: u32,
     pub orig_height: u32,
@@ -80,7 +78,6 @@ pub struct CachedTargetImage {
     pub proxy_data_url: String,
     pub diagnostics: ImageDiagnostics,
     pub target_stats: ReferenceStats,
-    pub ps_doc_info: Option<ExportedProxyInfo>,
 }
 
 #[derive(Clone)]
@@ -149,12 +146,6 @@ pub fn overlay_presets_dir(app_data_dir: &Path) -> Result<PathBuf, String> {
     let dir = app_data_dir.join("overlay_presets");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed creating overlay_presets directory: {e}"))?;
-    Ok(dir)
-}
-
-pub fn luts_output_dir(app_data_dir: &Path) -> Result<PathBuf, String> {
-    let dir = app_data_dir.join("luts");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating luts directory: {e}"))?;
     Ok(dir)
 }
 

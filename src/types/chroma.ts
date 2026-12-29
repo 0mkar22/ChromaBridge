@@ -59,21 +59,9 @@ export interface AiVisionRefinement {
   skinProtectionFloor: number;
 }
 
-export interface ExportedProxyInfo {
-  docName: string;
-  width: number;
-  height: number;
-  colorMode: string;
-  bitDepth: string;
-  isSaved: boolean;
-  proxyPath: string;
-  psVersion: string;
-}
-
 export interface LoadedImagePayload {
   sourceLabel: string;
   sourcePath?: string | null;
-  sourceIsPs: boolean;
   sourceIsRaw: boolean;
   origWidth: number;
   origHeight: number;
@@ -82,21 +70,7 @@ export interface LoadedImagePayload {
   proxyDataUrl: string;
   diagnostics: ImageDiagnostics;
   proposals: AdaptiveProposal[];
-  psDocInfo: ExportedProxyInfo | null;
   warnings: string[];
-}
-
-export interface PhotoshopStatus {
-  running: boolean;
-  version: string | null;
-  appName: string | null;
-  hasDocument: boolean;
-  docName: string | null;
-  width: number | null;
-  height: number | null;
-  colorMode: string | null;
-  bitDepth: string | null;
-  isSaved: boolean | null;
 }
 
 export interface ReferenceAnalysisPayload {
@@ -160,13 +134,6 @@ export interface PreviewLutPayload {
   size: number;
   data: number[];
   gradeTitle: string;
-}
-
-export interface ApplyResult {
-  appliedMethod: string;
-  groupName: string;
-  cubePath: string;
-  warnings: string[];
 }
 
 // --- Feature 2: Custom PNG Frame, Logo & Dynamic QR Code Overlay Types ---
@@ -499,7 +466,6 @@ export interface ThumbnailPayload {
 export interface AppSettings {
   geminiApiKey: string;
   rawConcurrency: number;
-  includeNativePsLayers: boolean;
   lastLiveWatchDir: string;
   lastLiveOutputDir: string;
   lastPrinterName: string;
@@ -507,6 +473,7 @@ export interface AppSettings {
   lastCameraLabel: string;
   lastCameraResolution: string;
   lastTetherCameraId: string;
+  lastEventSessionId: string | null;
 }
 
 // --- Direct Camera Detection & Live Feed Types ---
@@ -594,4 +561,45 @@ export interface SnapshotCaptureResult {
   printError: string | null;
 }
 
-export type WorkspaceTab = "adaptive" | "reference" | "batch" | "live";
+export type EventGradePreset =
+  | {
+      mode: "adaptive";
+      style: AdaptiveStyle;
+      skinProtection: number;
+    }
+  | {
+      mode: "reference";
+      savedLookId: string | null;
+      colorMatch: number;
+      toneMatch: number;
+      skinProtection: number;
+    };
+
+export interface EventSession {
+  id: string;
+  name: string;
+  date: string;
+  outputFolder: string;
+  hotFolder: string;
+  activeGradePreset: EventGradePreset;
+  fineTuneState: FineTuneParams;
+  overlayPresetId: string | null;
+  qrUrlTemplate: string;
+  selectedPrinter: string;
+  printCount: number;
+  createdAt: string;
+}
+
+export interface CreateEventSessionRequest {
+  name: string;
+  date: string;
+  outputFolder: string;
+  hotFolder: string;
+  activeGradePreset: EventGradePreset;
+  fineTuneState: FineTuneParams;
+  overlayPresetId: string | null;
+  qrUrlTemplate: string;
+  selectedPrinter: string;
+}
+
+export type WorkspaceTab = "edit" | "reference" | "live" | "batch";
