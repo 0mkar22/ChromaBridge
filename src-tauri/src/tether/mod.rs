@@ -20,7 +20,6 @@ use crate::color_engine::raw_decoder::{decode_any_image_f32, is_raw_path};
 use crate::color_engine::reference_match::compute_reference_stats;
 use crate::commands::{encode_rgb8_jpeg_data_url, LoadedImagePayload};
 use crate::overlay_engine::PreparedOverlayCache;
-use crate::print_manager::print_image_file;
 use crate::state::{AppState, CachedTargetImage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -389,16 +388,24 @@ fn spawn_intake_grade_processor(
                             },
                         );
 
-                        if dyn_cfg.auto_print {
+                        if dyn_cfg.auto_print && !dyn_cfg.suppress_individual_auto_print {
                             if let Some(print_cfg) = dyn_cfg.print_config.as_ref() {
-                                if !print_cfg.printer_name.trim().is_empty() {
-                                    let p_res = print_image_file(&saved_path, print_cfg);
+                                if app_state.print_queue.can_route_job(print_cfg) {
+                                    let p_res = app_state.print_queue.enqueue_source_image_file(
+                                        &saved_path,
+                                        &file_name,
+                                        print_cfg,
+                                    );
+                                    let assigned_printer = p_res
+                                        .as_ref()
+                                        .map(|j| j.target_printer.clone())
+                                        .unwrap_or_else(|_| print_cfg.printer_name.clone());
                                     let _ = app.emit(
                                         "camera-photo-printed",
                                         CameraPhotoPrintedEvent {
                                             shot_index: shot_idx,
                                             saved_path: saved_str,
-                                            printer_name: print_cfg.printer_name.clone(),
+                                            printer_name: assigned_printer,
                                             success: p_res.is_ok(),
                                             error: p_res.err(),
                                         },

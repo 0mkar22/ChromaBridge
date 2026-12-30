@@ -9,6 +9,7 @@ import {
   FolderOpen,
   HardDrive,
   Info,
+  LayoutGrid,
   Pause,
   Play,
   PowerOff,
@@ -18,6 +19,7 @@ import {
   Save,
   Sliders,
   Square,
+  Timer,
   Usb,
   Video,
 } from "lucide-react";
@@ -34,6 +36,8 @@ import type {
   LiveProcessingBehavior,
   OverlayConfig,
   PaperSizePreset,
+  PhotoBoothCountdownSec,
+  PhotoBoothLayoutKind,
   PrinterInfo,
   PrintFitMode,
   PrintJobConfig,
@@ -132,6 +136,20 @@ interface LiveCaptureTabProps {
   onChangeAutoPrint: (enabled: boolean) => void;
   autoPrintJob: PrintJobConfig;
   onChangeAutoPrintJob: (job: PrintJobConfig) => void;
+  // Photo Booth Mode props
+  boothModeEnabled: boolean;
+  onChangeBoothModeEnabled: (enabled: boolean) => void;
+  boothLayout: PhotoBoothLayoutKind;
+  onChangeBoothLayout: (layout: PhotoBoothLayoutKind) => void;
+  boothCountdownSec: PhotoBoothCountdownSec;
+  onChangeBoothCountdownSec: (sec: PhotoBoothCountdownSec) => void;
+  boothBgHex: string;
+  onChangeBoothBgHex: (hex: string) => void;
+  boothCutMarks: boolean;
+  onChangeBoothCutMarks: (enabled: boolean) => void;
+  boothSequenceActive: boolean;
+  onStartBoothSequence: () => void;
+  onAbortBoothSequence: () => void;
   selectedPendingShot: LiveFilmstripItem | null;
   busySavingShot: boolean;
   onStartWatching: () => void;
@@ -190,6 +208,19 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
   onChangeAutoPrint,
   autoPrintJob,
   onChangeAutoPrintJob,
+  boothModeEnabled,
+  onChangeBoothModeEnabled,
+  boothLayout,
+  onChangeBoothLayout,
+  boothCountdownSec,
+  onChangeBoothCountdownSec,
+  boothBgHex,
+  onChangeBoothBgHex,
+  boothCutMarks,
+  onChangeBoothCutMarks,
+  boothSequenceActive,
+  onStartBoothSequence,
+  onAbortBoothSequence,
   selectedPendingShot,
   busySavingShot,
   onStartWatching,
@@ -1257,6 +1288,165 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
             )}
           </div>
         </div>
+      </div>
+
+      {/* ================= 4. MULTI-SHOT PHOTO BOOTH LAYOUTS ================= */}
+      <div className="bg-[#222222] border border-[#353535] rounded p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <LayoutGrid className="w-3.5 h-3.5 text-[#75b8ff]" />
+            <span className="text-[11px] font-semibold text-[#ebebeb]">
+              Photo Booth Mode (4×6 · 300 DPI)
+            </span>
+          </div>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={boothModeEnabled}
+              disabled={boothSequenceActive}
+              onChange={(e) => onChangeBoothModeEnabled(e.target.checked)}
+              className="accent-[#2680eb]"
+            />
+            <span className="text-[10.5px] font-medium text-[#d6d6d6]">
+              {boothModeEnabled ? "Enabled" : "Off"}
+            </span>
+          </label>
+        </div>
+
+        {boothModeEnabled && (
+          <div className="space-y-2 pt-1 border-t border-[#2f2f2f] text-[10.5px]">
+            <div className="grid grid-cols-2 gap-1">
+              {(
+                [
+                  ["single_shot", "Single Shot (4×6)", "1 pose"],
+                  ["two_up", "2-Up (4×6)", "2 poses"],
+                  ["four_up_grid", "4-Up Grid (4×6)", "4 poses"],
+                  ["double_strip", "Double Strip (2×6×2)", "4 poses · cut"],
+                ] as const
+              ).map(([kind, title, sub]) => {
+                const selected = boothLayout === kind;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    disabled={boothSequenceActive}
+                    onClick={() => onChangeBoothLayout(kind)}
+                    className={`px-2 py-1.5 rounded border text-left transition-colors cursor-pointer ${
+                      selected
+                        ? "bg-[#2680eb]/22 border-[#3f91f5] text-white"
+                        : "bg-[#171717] hover:bg-[#202020] border-[#323232] text-[#cfcfcf]"
+                    }`}
+                  >
+                    <div className="font-semibold text-[10.5px] leading-tight">
+                      {title}
+                    </div>
+                    <div className="text-[9.5px] text-[#a6a6a6] mt-0.5">
+                      {sub}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Countdown Timer & Sheet Background */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1 text-[#c8c8c8]">
+                <Timer className="w-3 h-3 text-[#75b8ff]" />
+                <span>Countdown</span>
+              </span>
+              <div className="flex items-center gap-1 bg-[#161616] p-0.5 rounded border border-[#323232]">
+                {([3, 5, 0] as const).map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={boothSequenceActive}
+                    onClick={() => onChangeBoothCountdownSec(sec)}
+                    className={`px-2.5 py-0.5 rounded text-[10px] font-medium tabular-nums cursor-pointer ${
+                      boothCountdownSec === sec
+                        ? "bg-[#2680eb] text-white"
+                        : "text-[#b0b0b0] hover:text-white"
+                    }`}
+                  >
+                    {sec === 0 ? "Manual" : `${sec}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#c8c8c8]">Sheet Border</span>
+              <div className="flex items-center gap-1 bg-[#161616] p-0.5 rounded border border-[#323232]">
+                {(
+                  [
+                    ["#FFFFFF", "Pure White"],
+                    ["#121212", "Matte Black"],
+                  ] as const
+                ).map(([hex, lbl]) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    disabled={boothSequenceActive}
+                    onClick={() => onChangeBoothBgHex(hex)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
+                      boothBgHex.toUpperCase() === hex
+                        ? "bg-[#2f2f2f] text-white"
+                        : "text-[#a8a8a8] hover:text-white"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {boothLayout === "double_strip" && (
+              <label className="flex items-center gap-1.5 text-[10px] text-[#cfcfcf] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={boothCutMarks}
+                  disabled={boothSequenceActive}
+                  onChange={(e) => onChangeBoothCutMarks(e.target.checked)}
+                  className="accent-[#2680eb]"
+                />
+                <span>Include subtle center scissor cut ticks (2×6 × 2)</span>
+              </label>
+            )}
+
+            {boothSequenceActive ? (
+              <button
+                type="button"
+                onClick={onAbortBoothSequence}
+                className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-[#a82a33] hover:bg-[#c2343e] text-white font-semibold text-[11px] cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>Cancel Active Booth Sequence</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  !tetherSession.connected &&
+                  !activeFeedSelection &&
+                  !status.running
+                }
+                onClick={onStartBoothSequence}
+                title="Run automatic countdown, capture all layout poses, grade per slot, composite Frame/QR, and save/print 300-DPI 4×6 sheet"
+                className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11.5px] cursor-pointer transition-colors"
+              >
+                <Aperture className="w-3.5 h-3.5" />
+                <span>
+                  Start Photo Booth (
+                  {boothLayout === "single_shot"
+                    ? "1 Pose"
+                    : boothLayout === "two_up"
+                    ? "2 Poses"
+                    : "4 Poses"}
+                  )
+                </span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* ================= COLLAPSIBLE HOT FOLDER FALLBACK ================= */}

@@ -26,6 +26,8 @@ import { OverlayPanel } from "./components/OverlayPanel";
 import { FineTunePanel } from "./components/FineTunePanel";
 import { PrintModal } from "./components/PrintModal";
 import { PrintPreviewModal } from "./components/PrintPreviewModal";
+import { PrintQueueDrawer } from "./components/PrintQueueDrawer";
+import { PhotoBoothOverlayHud } from "./components/PhotoBoothOverlayHud";
 import { SettingsModal } from "./components/SettingsModal";
 import { EventSessionModal } from "./components/EventSessionModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
@@ -59,11 +61,14 @@ import {
   type OverlayPresetMeta,
   type OverlayVisualAssets,
   type PaperSizePreset,
+  type PhotoBoothCountdownSec,
+  type PhotoBoothLayoutKind,
   type PhotoCullState,
   type PreviewLutPayload,
   type PrintExecutionReport,
   type PrintJobConfig,
   type PrintPreviewPayload,
+  type PrintQueueSnapshot,
   type ReferenceAnalysisPayload,
   type SavedLookMeta,
   type TetherCameraInfo,
@@ -158,6 +163,38 @@ export const App: React.FC = () => {
   >({});
   const [cullFilter, setCullFilter] = useState<CullFilterMode>("all");
   const restoringSessionRef = useRef<boolean>(false);
+
+  // Phase 11: Production Print Queue & Multi-Shot Photo Booth state
+  const [printQueueOpen, setPrintQueueOpen] = useState<boolean>(false);
+  const [printQueueSnapshot, setPrintQueueSnapshot] =
+    useState<PrintQueueSnapshot>({
+      jobs: [],
+      poolConfig: { enabledPrinters: [], loadBalanceEnabled: false },
+      printerProfiles: [],
+      counts: { queued: 0, printing: 0, completed: 0, failed: 0 },
+    });
+
+  const [boothModeEnabled, setBoothModeEnabled] = useState<boolean>(false);
+  const [boothLayout, setBoothLayout] =
+    useState<PhotoBoothLayoutKind>("two_up");
+  const [boothCountdownSec, setBoothCountdownSec] =
+    useState<PhotoBoothCountdownSec>(3);
+  const [boothBgHex, setBoothBgHex] = useState<string>("#FFFFFF");
+  const [boothCutMarks, setBoothCutMarks] = useState<boolean>(true);
+  const [boothSequenceActive, setBoothSequenceActive] =
+    useState<boolean>(false);
+  const [boothSecondsLeft, setBoothSecondsLeft] = useState<number | null>(null);
+  const [boothFlashActive, setBoothFlashActive] = useState<boolean>(false);
+  const [boothAssembling, setBoothAssembling] = useState<boolean>(false);
+  const [boothCapturedPoses, setBoothCapturedPoses] = useState<
+    Array<{ sourcePath: string; thumbDataUrl: string }>
+  >([]);
+  const boothSequenceActiveRef = useRef<boolean>(false);
+  boothSequenceActiveRef.current = boothSequenceActive;
+  const boothCapturedPosesRef = useRef<
+    Array<{ sourcePath: string; thumbDataUrl: string }>
+  >([]);
+  boothCapturedPosesRef.current = boothCapturedPoses;
   const activeEventSessionRef = useRef<EventSession | null>(null);
   activeEventSessionRef.current = activeEventSession;
 
@@ -612,6 +649,10 @@ export const App: React.FC = () => {
 
     chromaApi.listSavedLooks().then(setSavedLooks).catch(() => {});
     chromaApi
+      .getPrintQueueSnapshot()
+      .then(setPrintQueueSnapshot)
+      .catch(() => {});
+    chromaApi
       .listCustomCubeLuts()
       .then((luts) => {
         setCustomLuts(luts);
@@ -1015,6 +1056,13 @@ export const App: React.FC = () => {
     }
   };
 
+  const requiredBoothPoses =
+    boothLayout === "single_shot"
+      ? 1
+      : boothLayout === "two_up"
+      ? 2
+      : 4;
+
   // Live Capture dynamic settings bundle
   const currentLiveDynamicSettings: LiveCaptureDynamicSettings = useMemo(
     () => ({
@@ -1027,6 +1075,8 @@ export const App: React.FC = () => {
       autoPrint: liveAutoPrint,
       printConfig: liveAutoPrint ? liveAutoPrintJob : null,
       manualRotationDeg: liveManualRotationDeg,
+      suppressIndividualAutoPrint:
+        boothSequenceActive && requiredBoothPoses > 1,
     }),
     [
       activeGradeSpec,
@@ -1038,6 +1088,8 @@ export const App: React.FC = () => {
       liveAutoPrint,
       liveAutoPrintJob,
       liveManualRotationDeg,
+      boothSequenceActive,
+      requiredBoothPoses,
     ]
   );
 
@@ -1056,7 +1108,184 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, [liveStatus.running, tetherSession.connected, currentLiveDynamicSettings]);
 
-  // Subscribe to Live Camera Watcher & USB Tether Tauri events
+  const boothLayoutRef = useRef<PhotoBoothLayoutKind>(boothLayout);
+  boothLayoutRef.current = boothLayout;
+  const boothCountdownSecRef = useRef<PhotoBoothCountdownSec>(boothCountdownSec);
+  boothCountdownSecRef.current = boothCountdownSec;
+  const boothBgHexRef = useRef<string>(boothBgHex);
+  boothBgHexRef.current = boothBgHex;
+  const boothCutMarksRef = useRef<boolean>(boothCutMarks);
+  boothCutMarksRef.current = boothCutMarks;
+
+  const finalizePhotoBoothSequence = useCallback(
+    async (poses: Array<{ sourcePath: string; thumbDataUrl: string }>) => {
+      setBoothAssembling(true);
+      setBoothSecondsLeft(null);
+      try {
+        const nextIdx =
+          Math.max(snapshotCounter, liveStatus.shotsCaptured) + 1;
+        setSnapshotCounter(nextIdx);
+        const res = await chromaApi.composePhotoboothSheet({
+          posePaths: poses.map((p) => p.sourcePath),
+          options: {
+            layout: boothLayoutRef.current,
+            backgroundHex: boothBgHexRef.current,
+            drawCenterCutMarks: boothCutMarksRef.current,
+          },
+          outputDir: liveOutputDirRef.current.trim() || null,
+          shotIndex: nextIdx,
+          settings: {
+            ...liveDynamicSettingsRef.current,
+            suppressIndividualAutoPrint: false,
+          },
+        });
+
+        setLoadedImage(res.imagePayload);
+        setLocalSourcePath(res.sourcePath);
+        setProposals(res.imagePayload.proposals);
+        setActiveLiveShotIndex(res.shotIndex);
+
+        const boothItem: LiveFilmstripItem = {
+          shotIndex: res.shotIndex,
+          sourcePath: res.sourcePath,
+          fileName: res.fileName,
+          isRaw: false,
+          thumbDataUrl: res.thumbDataUrl,
+          imagePayload: res.imagePayload,
+          status: res.savedPath ? "saved" : "pending",
+          savedPath: res.savedPath,
+          cleanPath: null,
+          printed: Boolean(res.queuedPrintJob),
+        };
+        setLiveFilmstrip((prev) => [boothItem, ...prev].slice(0, 60));
+
+        if (res.printError) {
+          showToast(`Booth saved, print error: ${res.printError}`, true);
+        } else if (res.queuedPrintJob) {
+          showToast(
+            `Photo Booth 4×6 queued on ${res.queuedPrintJob.targetPrinter}`
+          );
+        } else if (res.savedPath) {
+          showToast(`Photo Booth 4×6 saved (${res.fileName})`);
+        } else {
+          setInspectingStillWhileLive(true);
+          showToast("Photo Booth 4×6 composite ready");
+        }
+      } catch (err) {
+        showToast(String(err), true);
+      } finally {
+        setBoothAssembling(false);
+        setBoothSequenceActive(false);
+        boothSequenceActiveRef.current = false;
+        setBoothCapturedPoses([]);
+        boothCapturedPosesRef.current = [];
+        setBoothSecondsLeft(null);
+      }
+    },
+    [snapshotCounter, liveStatus.shotsCaptured, showToast]
+  );
+
+  const ingestCapturedBoothPose = useCallback(
+    (sourcePath: string, thumbDataUrl: string) => {
+      const reqCount =
+        boothLayoutRef.current === "single_shot"
+          ? 1
+          : boothLayoutRef.current === "two_up"
+          ? 2
+          : 4;
+      const nextPoses = [
+        ...boothCapturedPosesRef.current,
+        { sourcePath, thumbDataUrl },
+      ];
+      boothCapturedPosesRef.current = nextPoses;
+      setBoothCapturedPoses(nextPoses);
+      setInspectingStillWhileLive(false);
+
+      if (nextPoses.length >= reqCount) {
+        void finalizePhotoBoothSequence(nextPoses.slice(0, reqCount));
+      } else {
+        const sec = boothCountdownSecRef.current;
+        setBoothSecondsLeft(sec > 0 ? sec : 1);
+      }
+    },
+    [finalizePhotoBoothSequence]
+  );
+
+  const handleAbortBoothSequence = useCallback(() => {
+    setBoothSequenceActive(false);
+    boothSequenceActiveRef.current = false;
+    setBoothSecondsLeft(null);
+    setBoothCapturedPoses([]);
+    boothCapturedPosesRef.current = [];
+    setBoothAssembling(false);
+    showToast("Photo Booth sequence cancelled");
+  }, [showToast]);
+
+  const handleStartBoothSequence = useCallback(() => {
+    if (
+      !tetherSession.connected &&
+      !activeFeedSelection &&
+      !liveStatus.running
+    ) {
+      showToast(
+        "Connect a USB camera, start Live Feed, or start Hot Folder watching first.",
+        true
+      );
+      return;
+    }
+    setInspectingStillWhileLive(false);
+    setBoothCapturedPoses([]);
+    boothCapturedPosesRef.current = [];
+    setBoothAssembling(false);
+    setBoothSequenceActive(true);
+    boothSequenceActiveRef.current = true;
+    setBoothSecondsLeft(boothCountdownSec > 0 ? boothCountdownSec : 1);
+  }, [
+    tetherSession.connected,
+    activeFeedSelection,
+    liveStatus.running,
+    boothCountdownSec,
+    showToast,
+  ]);
+
+  // Countdown tick timer for Photo Booth Mode
+  useEffect(() => {
+    if (!boothSequenceActive || boothSecondsLeft === null) return;
+    if (boothSecondsLeft > 0) {
+      const timer = window.setTimeout(() => {
+        setBoothSecondsLeft((prev) => (prev !== null ? prev - 1 : null));
+      }, 1000);
+      return () => window.clearTimeout(timer);
+    }
+
+    // Countdown hit 0 -> flash shutter & trigger active camera capture
+    setBoothSecondsLeft(null);
+    setBoothFlashActive(true);
+    const flashTimer = window.setTimeout(
+      () => setBoothFlashActive(false),
+      200
+    );
+
+    if (tetherSession.connected) {
+      chromaApi.triggerTetherShutter().catch((err) => {
+        showToast(String(err), true);
+        handleAbortBoothSequence();
+      });
+    } else if (activeFeedSelection) {
+      window.dispatchEvent(new CustomEvent("cb-trigger-snapshot"));
+    }
+
+    return () => window.clearTimeout(flashTimer);
+  }, [
+    boothSequenceActive,
+    boothSecondsLeft,
+    tetherSession.connected,
+    activeFeedSelection,
+    handleAbortBoothSequence,
+    showToast,
+  ]);
+
+  // Subscribe to Live Camera Watcher, USB Tether & Production Print Queue Tauri events
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -1079,6 +1308,12 @@ export const App: React.FC = () => {
     track(
       chromaApi.onCameraPhotoLoaded((ev) => {
         setDetectingFileName(null);
+
+        if (boothSequenceActiveRef.current) {
+          ingestCapturedBoothPose(ev.sourcePath, ev.thumbDataUrl);
+          return;
+        }
+
         setLoadedImage(ev.imagePayload);
         setLocalSourcePath(ev.sourcePath);
         setProposals(ev.imagePayload.proposals);
@@ -1157,7 +1392,6 @@ export const App: React.FC = () => {
                 printJob: queuedJob,
                 shotIndex: ev.shotIndex,
               });
-              recordEventPrints(queuedJob.copies);
               setLiveFilmstrip((prev) =>
                 prev.map((it) =>
                   it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
@@ -1167,7 +1401,7 @@ export const App: React.FC = () => {
                 showToast(rep.warning, true);
               } else {
                 showToast(
-                  `Printed to ${queuedJob.printerName}${
+                  `Queued on ${rep.printerName}${
                     rep.borderlessApplied ? " (Borderless)" : ""
                   }`
                 );
@@ -1214,7 +1448,6 @@ export const App: React.FC = () => {
               shotIndex: ev.shotIndex,
             })
             .then((rep) => {
-              recordEventPrints(queuedJob.copies);
               setLiveFilmstrip((prev) =>
                 prev.map((it) =>
                   it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
@@ -1224,7 +1457,7 @@ export const App: React.FC = () => {
                 showToast(rep.warning, true);
               } else {
                 showToast(
-                  `Printed to ${queuedJob.printerName}${
+                  `Queued on ${rep.printerName}${
                     rep.borderlessApplied ? " (Borderless)" : ""
                   }`
                 );
@@ -1243,18 +1476,46 @@ export const App: React.FC = () => {
     track(
       chromaApi.onCameraPhotoPrinted((ev) => {
         if (ev.success) {
-          recordEventPrints(liveAutoPrintJobRef.current.copies || 1);
           setLiveFilmstrip((prev) =>
             prev.map((it) =>
               it.shotIndex === ev.shotIndex ? { ...it, printed: true } : it
             )
           );
           showToast(
-            `Sent #${String(ev.shotIndex).padStart(3, "0")} to ${ev.printerName}`
+            `Queued #${String(ev.shotIndex).padStart(3, "0")} on ${ev.printerName}`
           );
         } else {
           showToast(
             `Auto-Print failed on ${ev.printerName}: ${ev.error ?? "Printer error"}`,
+            true
+          );
+        }
+      })
+    );
+
+    track(
+      chromaApi.onPrintQueueUpdated((snap) => {
+        setPrintQueueSnapshot(snap);
+      })
+    );
+
+    track(
+      chromaApi.onPrintJobCompleted((ev) => {
+        if (ev.updatedSession) {
+          activeEventSessionRef.current = ev.updatedSession;
+          setActiveEventSession(ev.updatedSession);
+          setEventSessions((prev) =>
+            prev.map((s) =>
+              s.id === ev.updatedSession!.id ? ev.updatedSession! : s
+            )
+          );
+        } else {
+          recordEventPrints(ev.copies);
+        }
+
+        if (ev.trayReport.lowPaperAlert) {
+          showToast(
+            `Low paper warning: ${ev.trayReport.remainingSheets} sheet(s) left in ${ev.printerName}`,
             true
           );
         }
@@ -1287,7 +1548,7 @@ export const App: React.FC = () => {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [recordEventPrints, showToast]);
+  }, [ingestCapturedBoothPose, recordEventPrints, showToast]);
 
   // Recompute fast 17x17x17 base 3D LUT in Rust whenever target image, mode, or base match parameters change
   useEffect(() => {
@@ -1792,7 +2053,9 @@ export const App: React.FC = () => {
       const nextIdx = Math.max(snapshotCounter, liveStatus.shotsCaptured) + 1;
       setSnapshotCounter(nextIdx);
       const fileName = `LiveSnap_${String(nextIdx).padStart(4, "0")}.jpg`;
+      const isBoothCapture = boothSequenceActiveRef.current && !printOverride;
       const shouldAutoSave =
+        !isBoothCapture &&
         (liveBehavior === "auto_grade_and_save" || Boolean(printOverride)) &&
         Boolean(liveOutputDir.trim());
 
@@ -1803,9 +2066,20 @@ export const App: React.FC = () => {
           outputDir: liveOutputDir.trim() || null,
           autoSave: shouldAutoSave,
           shotIndex: nextIdx,
-          settings: currentLiveDynamicSettings,
+          settings: isBoothCapture
+            ? {
+                ...currentLiveDynamicSettings,
+                autoPrint: false,
+                suppressIndividualAutoPrint: true,
+              }
+            : currentLiveDynamicSettings,
           printOverride,
         });
+
+        if (isBoothCapture) {
+          ingestCapturedBoothPose(res.sourcePath, res.thumbDataUrl);
+          return;
+        }
 
         setLoadedImage(res.imagePayload);
         setLocalSourcePath(res.sourcePath);
@@ -1834,23 +2108,11 @@ export const App: React.FC = () => {
           }));
         }
 
-        if (res.printed) {
-          recordEventPrints(
-            printOverride?.copies ??
-              currentLiveDynamicSettings.printConfig?.copies ??
-              1
-          );
-        }
-
         if (res.printError) {
           showToast(`Print failed: ${res.printError}`, true);
         } else if (res.printed) {
           showToast(
-            `Printed #${String(res.shotIndex).padStart(3, "0")} to ${
-              printOverride?.printerName ??
-              currentLiveDynamicSettings.printConfig?.printerName ??
-              "printer"
-            }`
+            `Queued #${String(res.shotIndex).padStart(3, "0")} for printing`
           );
         } else if (res.savedPath) {
           showToast(
@@ -1879,7 +2141,7 @@ export const App: React.FC = () => {
       liveBehavior,
       liveOutputDir,
       currentLiveDynamicSettings,
-      recordEventPrints,
+      ingestCapturedBoothPose,
       showToast,
     ]
   );
@@ -1894,12 +2156,17 @@ export const App: React.FC = () => {
   // Silent one-click direct print for an existing Live Cam shot
   const handleDirectPrintLiveShot = useCallback(
     async (item: LiveFilmstripItem, job: PrintJobConfig) => {
-      if (!job.printerName.trim()) {
+      const hasPool =
+        printQueueSnapshot.poolConfig.loadBalanceEnabled &&
+        printQueueSnapshot.poolConfig.enabledPrinters.length > 0;
+      if (!job.printerName.trim() && !hasPool) {
         showToast("Select a printer in Quick Print settings first.", true);
         return;
       }
       setBusyQuickPrinting(true);
-      showToast(`Sending to ${job.printerName}...`);
+      showToast(
+        `Queuing print${job.printerName.trim() ? ` to ${job.printerName}` : ""}...`
+      );
       try {
         let renderedPath = item.savedPath;
         if (!renderedPath && liveOutputDir.trim()) {
@@ -1936,7 +2203,6 @@ export const App: React.FC = () => {
           shotIndex: item.shotIndex,
         });
 
-        recordEventPrints(job.copies);
         setLiveFilmstrip((prev) =>
           prev.map((it) =>
             it.shotIndex === item.shotIndex ? { ...it, printed: true } : it
@@ -1944,14 +2210,14 @@ export const App: React.FC = () => {
         );
         setSettings((prev) => ({
           ...prev,
-          lastPrinterName: job.printerName,
+          lastPrinterName: job.printerName || prev.lastPrinterName,
           lastPaperSize: job.paperSize,
         }));
         if (rep.warning) {
           showToast(rep.warning, true);
         } else {
           showToast(
-            `Sent to ${job.printerName}${
+            `Queued on ${rep.printerName}${
               rep.borderlessApplied ? " (Borderless)" : ""
             }`
           );
@@ -1963,6 +2229,7 @@ export const App: React.FC = () => {
       }
     },
     [
+      printQueueSnapshot.poolConfig,
       liveOutputDir,
       currentLiveDynamicSettings,
       cropByPhotoKey,
@@ -1970,7 +2237,6 @@ export const App: React.FC = () => {
       fineTune,
       hasAnyActiveOverlay,
       overlayConfig,
-      recordEventPrints,
       showToast,
     ]
   );
@@ -2132,11 +2398,6 @@ export const App: React.FC = () => {
         item.shotIndex,
         currentLiveDynamicSettings
       );
-      if (res.printed) {
-        recordEventPrints(
-          currentLiveDynamicSettings.printConfig?.copies ?? 1
-        );
-      }
       setLiveFilmstrip((prev) =>
         prev.map((it) =>
           it.shotIndex === item.shotIndex
@@ -2203,17 +2464,16 @@ export const App: React.FC = () => {
         printJob: job,
         shotIndex: printModalTarget.shotIndex,
       });
-      recordEventPrints(job.copies);
       setSettings((prev) => ({
         ...prev,
-        lastPrinterName: job.printerName,
+        lastPrinterName: job.printerName || prev.lastPrinterName,
         lastPaperSize: job.paperSize,
       }));
       setLiveAutoPrintJob((prev) =>
         prev.printerName === job.printerName || !prev.printerName
           ? {
               ...prev,
-              printerName: job.printerName,
+              printerName: job.printerName || prev.printerName,
               paperSize: job.paperSize,
               mediaType: job.mediaType ?? prev.mediaType,
             }
@@ -2223,7 +2483,7 @@ export const App: React.FC = () => {
         showToast(rep.warning, true);
       } else {
         showToast(
-          `Sent to ${rep.printerName}${
+          `Queued on ${rep.printerName}${
             rep.borderlessApplied ? " (Borderless)" : ""
           }`
         );
@@ -2265,17 +2525,16 @@ export const App: React.FC = () => {
       showToast(`Sending previewed print file to ${job.printerName}...`);
       try {
         const rep = await chromaApi.printExistingPreviewFile(filePath, job);
-        recordEventPrints(job.copies);
         setSettings((prev) => ({
           ...prev,
-          lastPrinterName: job.printerName,
+          lastPrinterName: job.printerName || prev.lastPrinterName,
           lastPaperSize: job.paperSize,
         }));
         if (rep.warning) {
           showToast(rep.warning, true);
         } else {
           showToast(
-            `Sent to ${rep.printerName}${
+            `Queued on ${rep.printerName}${
               rep.borderlessApplied ? " (Borderless)" : ""
             }`
           );
@@ -2286,7 +2545,7 @@ export const App: React.FC = () => {
         return null;
       }
     },
-    [recordEventPrints, showToast]
+    [showToast]
   );
 
   const handleExportCube = async () => {
@@ -2437,6 +2696,17 @@ export const App: React.FC = () => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.code === "Space" && !e.repeat) {
+        if (
+          boothModeEnabled &&
+          !boothSequenceActive &&
+          (tetherSession.connected ||
+            Boolean(activeFeedSelection) ||
+            liveStatus.running)
+        ) {
+          e.preventDefault();
+          handleStartBoothSequence();
+          return;
+        }
         if (tetherSession.connected) {
           e.preventDefault();
           void handleTriggerTetherShutter();
@@ -2550,6 +2820,10 @@ export const App: React.FC = () => {
     printModalTarget.open,
     inAppPrintPreview,
     showShortcutsModal,
+    boothModeEnabled,
+    boothSequenceActive,
+    liveStatus.running,
+    handleStartBoothSequence,
     tetherSession.connected,
     activeFeedSelection,
     loadedImage,
@@ -2580,6 +2854,9 @@ export const App: React.FC = () => {
         onOpenPhoto={() => void handleOpenLocalFile()}
         onOpenFolder={() => void handleOpenFolder()}
         onOpenPrint={handleOpenToolbarPrint}
+        printQueueOpen={printQueueOpen}
+        printQueueCounts={printQueueSnapshot.counts}
+        onTogglePrintQueue={() => setPrintQueueOpen((o) => !o)}
         onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenSettings={() => setShowSettings(true)}
       />
@@ -2587,7 +2864,17 @@ export const App: React.FC = () => {
       {/* Zone 2 (Center Stage) + Zone 3 (Right Inspector) */}
       <div className="flex-1 min-h-0 flex flex-row overflow-hidden">
         {/* Zone 2: Center Stage (Main Viewport + Collapsible Bottom Filmstrip) */}
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <PhotoBoothOverlayHud
+            active={boothSequenceActive}
+            layout={boothLayout}
+            requiredPoses={requiredBoothPoses}
+            capturedPoses={boothCapturedPoses}
+            secondsLeft={boothSecondsLeft}
+            flashActive={boothFlashActive}
+            assembling={boothAssembling}
+            onAbort={handleAbortBoothSequence}
+          />
           {tetherSession.connected && !inspectingStillWhileLive ? (
             <TetherLiveView
               session={tetherSession}
@@ -2985,6 +3272,19 @@ export const App: React.FC = () => {
                 onChangeAutoPrint={setLiveAutoPrint}
                 autoPrintJob={liveAutoPrintJob}
                 onChangeAutoPrintJob={setLiveAutoPrintJob}
+                boothModeEnabled={boothModeEnabled}
+                onChangeBoothModeEnabled={setBoothModeEnabled}
+                boothLayout={boothLayout}
+                onChangeBoothLayout={setBoothLayout}
+                boothCountdownSec={boothCountdownSec}
+                onChangeBoothCountdownSec={setBoothCountdownSec}
+                boothBgHex={boothBgHex}
+                onChangeBoothBgHex={setBoothBgHex}
+                boothCutMarks={boothCutMarks}
+                onChangeBoothCutMarks={setBoothCutMarks}
+                boothSequenceActive={boothSequenceActive}
+                onStartBoothSequence={handleStartBoothSequence}
+                onAbortBoothSequence={handleAbortBoothSequence}
                 selectedPendingShot={selectedPendingLiveShot}
                 busySavingShot={busySavingLiveShot}
                 onStartWatching={handleStartLiveWatching}
@@ -3132,6 +3432,14 @@ export const App: React.FC = () => {
         <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
       )}
 
+      <PrintQueueDrawer
+        open={printQueueOpen}
+        snapshot={printQueueSnapshot}
+        onSnapshotChange={setPrintQueueSnapshot}
+        onClose={() => setPrintQueueOpen(false)}
+        onStatusToast={showToast}
+      />
+
       {printModalTarget.open && (
         <PrintModal
           defaultPrinterName={
@@ -3143,6 +3451,7 @@ export const App: React.FC = () => {
           onPrint={handleExecutePrint}
           onPreviewPrintFile={handleExecutePreviewPrintFile}
           onOpenLastPrintPreview={handleOpenLastPrintPreview}
+          onOpenPrintQueue={() => setPrintQueueOpen(true)}
           onStatusToast={showToast}
           onClose={() =>
             setPrintModalTarget((prev) => ({ ...prev, open: false }))

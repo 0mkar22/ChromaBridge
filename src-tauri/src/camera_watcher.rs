@@ -9,8 +9,7 @@ use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::commands::{encode_rgb8_jpeg_data_url, GradeSpec, LoadedImagePayload};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
 use crate::print_manager::{
-    flatten_rgba8_to_opaque_white_rgb8, print_image_file, save_rgb8_jpeg_with_srgb_icc,
-    PrintJobConfig,
+    flatten_rgba8_to_opaque_white_rgb8, save_rgb8_jpeg_with_srgb_icc, PrintJobConfig,
 };
 use crate::state::{AppState, CachedTargetImage};
 use image::{ImageFormat, RgbaImage};
@@ -53,6 +52,8 @@ pub struct LiveCaptureDynamicSettings {
     pub print_config: Option<PrintJobConfig>,
     #[serde(default)]
     pub manual_rotation_deg: u16,
+    #[serde(default)]
+    pub suppress_individual_auto_print: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,27 +318,13 @@ pub fn save_rgb_f32_clean_copy(
     Ok(clean_path)
 }
 
-/// Grades, composites overlays (Frame -> Logo -> Crisp QR) post-LUT, and writes final output + optional Clean copy.
-pub fn grade_composite_and_save_photo(
-    src_path: &Path,
-    output_dir: &Path,
-    shot_index: usize,
+/// Applies the active Live Capture grade (`33x33x33` LUT + Fine-Tune + Skin Smoothing + Luminance USM) to a single `RgbF32Image`.
+pub fn grade_single_photo_f32(
+    mut img: RgbF32Image,
     dyn_cfg: &LiveCaptureDynamicSettings,
     active_ref_stats: Option<&ReferenceStats>,
     active_custom_lut: Option<&crate::color_engine::lut::Lut3D>,
-    overlay_cache: &PreparedOverlayCache,
-    decoded_override: Option<RgbF32Image>,
-) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
-    let has_exif_rot = decoded_override.is_none()
-        && crate::tether::orientation::file_has_non_zero_exif_orientation(src_path);
-    let mut img = match decoded_override {
-        Some(existing) => existing,
-        None => decode_any_image_f32(src_path)?,
-    };
-    if !has_exif_rot && dyn_cfg.manual_rotation_deg % 360 != 0 {
-        img = img.rotate_cw(dyn_cfg.manual_rotation_deg);
-    }
-
+) -> RgbF32Image {
     let base_lut = match &dyn_cfg.grade {
         GradeSpec::Adaptive {
             style,
@@ -392,6 +379,31 @@ pub fn grade_composite_and_save_photo(
         dyn_cfg.fine_tune.sharpness,
         dyn_cfg.fine_tune.intensity,
     );
+    img
+}
+
+/// Grades, composites overlays (Frame -> Logo -> Crisp QR) post-LUT, and writes final output + optional Clean copy.
+pub fn grade_composite_and_save_photo(
+    src_path: &Path,
+    output_dir: &Path,
+    shot_index: usize,
+    dyn_cfg: &LiveCaptureDynamicSettings,
+    active_ref_stats: Option<&ReferenceStats>,
+    active_custom_lut: Option<&crate::color_engine::lut::Lut3D>,
+    overlay_cache: &PreparedOverlayCache,
+    decoded_override: Option<RgbF32Image>,
+) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
+    let has_exif_rot = decoded_override.is_none()
+        && crate::tether::orientation::file_has_non_zero_exif_orientation(src_path);
+    let mut img = match decoded_override {
+        Some(existing) => existing,
+        None => decode_any_image_f32(src_path)?,
+    };
+    if !has_exif_rot && dyn_cfg.manual_rotation_deg % 360 != 0 {
+        img = img.rotate_cw(dyn_cfg.manual_rotation_deg);
+    }
+
+    let img = grade_single_photo_f32(img, dyn_cfg, active_ref_stats, active_custom_lut);
 
     let file_name = src_path
         .file_name()
@@ -737,17 +749,27 @@ pub fn spawn_live_camera_watcher(
                                 },
                             );
 
-                            // Optional Auto-Print after saving
-                            if dyn_cfg.auto_print {
+                            // Optional Auto-Print after saving (routed through multi-printer PrintQueueManager)
+                            if dyn_cfg.auto_print && !dyn_cfg.suppress_individual_auto_print {
                                 if let Some(print_cfg) = dyn_cfg.print_config.as_ref() {
-                                    if !print_cfg.printer_name.trim().is_empty() {
-                                        let p_res = print_image_file(&saved_path, print_cfg);
+                                    if app_state.print_queue.can_route_job(print_cfg) {
+                                        let p_res = app_state
+                                            .print_queue
+                                            .enqueue_source_image_file(
+                                                &saved_path,
+                                                &file_name,
+                                                print_cfg,
+                                            );
+                                        let assigned_printer = p_res
+                                            .as_ref()
+                                            .map(|j| j.target_printer.clone())
+                                            .unwrap_or_else(|_| print_cfg.printer_name.clone());
                                         let _ = app.emit(
                                             "camera-photo-printed",
                                             CameraPhotoPrintedEvent {
                                                 shot_index: shot_idx,
                                                 saved_path: saved_str,
-                                                printer_name: print_cfg.printer_name.clone(),
+                                                printer_name: assigned_printer,
                                                 success: p_res.is_ok(),
                                                 error: p_res.err(),
                                             },

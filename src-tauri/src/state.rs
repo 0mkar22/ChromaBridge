@@ -5,6 +5,7 @@ use crate::color_engine::live_smoother::LiveLightingSmoother;
 use crate::color_engine::lut::Lut3D;
 use crate::color_engine::reference_match::ReferenceStats;
 use crate::color_engine::RgbF32Image;
+use crate::print_queue::{PrintQueueManager, PrinterPoolConfig};
 use crate::tether::TetherSessionHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -119,11 +120,30 @@ pub struct AppState {
     pub live_watcher: Mutex<Option<LiveWatcherHandle>>,
     pub tether_session: Mutex<Option<TetherSessionHandle>>,
     pub last_print_file: Mutex<Option<PathBuf>>,
-    pub settings: Mutex<AppSettings>,
+    pub print_queue: Arc<PrintQueueManager>,
+    pub settings: Arc<Mutex<AppSettings>>,
 }
 
 impl AppState {
-    pub fn new(initial_settings: AppSettings) -> Self {
+    pub fn new(
+        initial_settings: AppSettings,
+        app_data_dir: PathBuf,
+        spool_queue_dir: PathBuf,
+        initial_pool: PrinterPoolConfig,
+    ) -> Self {
+        let settings = Arc::new(Mutex::new(initial_settings));
+        let settings_for_queue = Arc::clone(&settings);
+        let print_queue = PrintQueueManager::new(
+            app_data_dir,
+            spool_queue_dir,
+            initial_pool,
+            Arc::new(move || {
+                settings_for_queue
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.last_event_session_id.clone())
+            }),
+        );
         Self {
             active_image: Mutex::new(None),
             active_reference: Mutex::new(None),
@@ -134,7 +154,8 @@ impl AppState {
             live_watcher: Mutex::new(None),
             tether_session: Mutex::new(None),
             last_print_file: Mutex::new(None),
-            settings: Mutex::new(initial_settings),
+            print_queue,
+            settings,
         }
     }
 }

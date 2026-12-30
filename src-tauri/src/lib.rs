@@ -4,14 +4,19 @@ pub mod camera_watcher;
 pub mod color_engine;
 pub mod commands;
 pub mod overlay_engine;
+pub mod photobooth_layout;
 pub mod preset_manager;
+pub mod print_calibration;
 pub mod print_manager;
+pub mod print_queue;
 pub mod session_manager;
 pub mod state;
 pub mod tether;
 
-use state::{AppSettings, AppState};
-use tauri::Manager;
+use print_queue::PrinterPoolConfig;
+use state::{temp_print_dir, AppSettings, AppState};
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -20,12 +25,33 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let initial_settings = app
+            let app_data_dir = app
                 .path()
                 .app_data_dir()
-                .map(|dir| AppSettings::load_from_dir(&dir))
-                .unwrap_or_default();
-            app.manage(AppState::new(initial_settings));
+                .unwrap_or_else(|_| std::env::temp_dir().join("chromabridge_appdata"));
+            let initial_settings = AppSettings::load_from_dir(&app_data_dir);
+            let initial_pool = PrinterPoolConfig::load_from_dir(&app_data_dir);
+            let spool_queue_dir = temp_print_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("chromabridge_print_spool"))
+                .join("queue");
+
+            let state = AppState::new(
+                initial_settings,
+                app_data_dir,
+                spool_queue_dir,
+                initial_pool,
+            );
+            let handle_for_snap = app.handle().clone();
+            let handle_for_done = app.handle().clone();
+            state.print_queue.set_observers(
+                Arc::new(move |snap| {
+                    let _ = handle_for_snap.emit("print-queue-updated", snap);
+                }),
+                Arc::new(move |done_evt| {
+                    let _ = handle_for_done.emit("print-job-completed", done_evt);
+                }),
+            );
+            app.manage(state);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -75,10 +101,23 @@ pub fn run() {
             commands::delete_overlay_preset,
             commands::list_printers,
             commands::print_image,
+            commands::enqueue_print_job,
             commands::generate_print_preview,
             commands::get_last_print_preview,
             commands::print_existing_preview_file,
+            commands::enqueue_existing_print_file,
             commands::open_printer_driver_properties,
+            commands::get_print_queue_snapshot,
+            commands::retry_print_job,
+            commands::reprint_completed_job,
+            commands::cancel_pending_print_jobs,
+            commands::clear_completed_print_jobs,
+            commands::update_printer_pool_config,
+            commands::list_printer_calibrations,
+            commands::save_printer_calibration,
+            commands::set_printer_tray_capacity,
+            commands::refill_printer_tray,
+            commands::compose_photobooth_sheet,
             commands::analyze_live_frame,
             commands::detect_frame_auto_rotation,
             commands::list_usb_cameras,

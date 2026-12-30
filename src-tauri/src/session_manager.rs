@@ -230,6 +230,27 @@ pub fn delete_session_in_dir(app_data_dir: &Path, id: &str) -> Result<(), String
     write_all_sessions_atomic(app_data_dir, &sessions)
 }
 
+/// Atomically increments `print_count` by `delta` for `session_id` inside `event_sessions.json`.
+/// Returns `Ok(Some(updated_session))` when found, or `Ok(None)` if `session_id` is empty/missing.
+pub fn increment_session_print_count_in_dir(
+    app_data_dir: &Path,
+    session_id: &str,
+    delta: u32,
+) -> Result<Option<EventSession>, String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() || delta == 0 {
+        return Ok(None);
+    }
+    let mut sessions = read_all_sessions(app_data_dir)?;
+    let Some(slot) = sessions.iter_mut().find(|s| s.id == trimmed) else {
+        return Ok(None);
+    };
+    slot.print_count = slot.print_count.saturating_add(delta);
+    let updated = slot.clone();
+    write_all_sessions_atomic(app_data_dir, &sessions)?;
+    Ok(Some(updated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

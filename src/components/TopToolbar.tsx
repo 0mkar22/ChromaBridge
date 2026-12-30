@@ -7,12 +7,17 @@ import {
   FolderOpen,
   HelpCircle,
   ImagePlus,
+  Layers,
   Plus,
   Printer,
   Settings,
   Trash2,
 } from "lucide-react";
-import type { EventSession, WorkspaceTab } from "../types/chroma";
+import type {
+  EventSession,
+  PrintQueueCounts,
+  WorkspaceTab,
+} from "../types/chroma";
 
 interface TopToolbarProps {
   activeTab: WorkspaceTab;
@@ -27,6 +32,9 @@ interface TopToolbarProps {
   onOpenPhoto: () => void;
   onOpenFolder: () => void;
   onOpenPrint: () => void;
+  printQueueOpen: boolean;
+  printQueueCounts: PrintQueueCounts;
+  onTogglePrintQueue: () => void;
   onOpenShortcuts: () => void;
   onOpenSettings: () => void;
 }
@@ -51,6 +59,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenPhoto,
   onOpenFolder,
   onOpenPrint,
+  printQueueOpen,
+  printQueueCounts,
+  onTogglePrintQueue,
   onOpenShortcuts,
   onOpenSettings,
 }) => {
@@ -102,10 +113,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             </span>
             {activeSession && (
               <span
-                title={`${activeSession.printCount} prints recorded in this event`}
-                className="px-1.5 py-0.5 rounded bg-[#183b2c] border border-[#2a694e] text-[10px] font-semibold text-[#89f0c2] tabular-nums shrink-0"
+                title={`${activeSession.printCount} completed prints in this event`}
+                className="px-1.5 py-0.5 rounded bg-[#183b2c] border border-[#2a694e] text-[10.5px] font-semibold text-[#89f0c2] tabular-nums shrink-0"
               >
-                {activeSession.printCount} prt
+                Prints: {activeSession.printCount}
               </span>
             )}
             <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a] shrink-0" />
@@ -282,7 +293,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         })}
       </nav>
 
-      {/* Right: Quick Print & Workstation Preferences */}
+      {/* Right: Quick Print, Production Print Queue Drawer & Workstation Preferences */}
       <div className="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
@@ -293,6 +304,32 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <Printer className="w-3.5 h-3.5 text-[#89f0c2]" />
           <span className="hidden xl:inline">Print</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onTogglePrintQueue}
+          title="Toggle Production Print Queue, Multi-Printer Load Balancing & Paper-Tray Tracker"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-[11.5px] font-medium transition-colors cursor-pointer ${
+            printQueueOpen
+              ? "bg-[#2680eb]/25 border-[#3f91f5] text-white"
+              : printQueueCounts.failed > 0
+              ? "bg-[#3d1f23] hover:bg-[#4c272c] border-[#823840] text-[#ffb8bc]"
+              : "bg-[#2b2b2b] hover:bg-[#383838] border-[#3d3d3d] text-[#ebebeb]"
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
+          <span className="hidden xl:inline">Queue</span>
+          {printQueueCounts.printing + printQueueCounts.queued > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-[#2680eb] text-white text-[10px] font-semibold tabular-nums animate-pulse">
+              {printQueueCounts.printing + printQueueCounts.queued}
+            </span>
+          )}
+          {printQueueCounts.failed > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-[#d7373f] text-white text-[10px] font-semibold tabular-nums">
+              {printQueueCounts.failed} err
+            </span>
+          )}
         </button>
 
         <button

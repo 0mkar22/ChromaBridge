@@ -8,13 +8,16 @@ import {
   Plus,
   Printer,
   RefreshCw,
+  RotateCcw,
   Settings2,
   SlidersHorizontal,
 } from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import type {
   PaperSizePreset,
+  PrinterCalibrationProfile,
   PrinterInfo,
+  PrinterPoolConfig,
   PrintFitMode,
   PrintJobConfig,
   PrintMediaType,
@@ -62,6 +65,13 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
   const [popoverOpen, setPopoverOpen] = useState<boolean>(false);
   const [printers, setPrinters] = useState<PrinterInfo[]>([]);
   const [loadingPrinters, setLoadingPrinters] = useState<boolean>(false);
+  const [poolConfig, setPoolConfig] = useState<PrinterPoolConfig>({
+    enabledPrinters: [],
+    loadBalanceEnabled: false,
+  });
+  const [printerProfiles, setPrinterProfiles] = useState<
+    PrinterCalibrationProfile[]
+  >([]);
 
   const printJobRef = useRef<PrintJobConfig>(printJob);
   printJobRef.current = printJob;
@@ -69,8 +79,15 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
   const refreshPrinters = useCallback(async () => {
     setLoadingPrinters(true);
     try {
-      const list = await chromaApi.listPrinters();
+      const [list, snap] = await Promise.all([
+        chromaApi.listPrinters(),
+        chromaApi.getPrintQueueSnapshot().catch(() => null),
+      ]);
       setPrinters(list);
+      if (snap) {
+        setPoolConfig(snap.poolConfig);
+        setPrinterProfiles(snap.printerProfiles);
+      }
       if (list.length > 0) {
         const cur = printJobRef.current;
         const matched =
@@ -117,15 +134,71 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
   }, [popoverOpen]);
 
   const activePrinterObj = printers.find((p) => p.name === printJob.printerName);
-  const hasPrinter = Boolean(printJob.printerName.trim());
-  const isOffline = Boolean(activePrinterObj?.isOffline);
+  const isPoolActive =
+    poolConfig.loadBalanceEnabled && poolConfig.enabledPrinters.length >= 2;
+  const hasPrinter = Boolean(printJob.printerName.trim()) || isPoolActive;
+  const isOffline = !isPoolActive && Boolean(activePrinterObj?.isOffline);
 
   const maxPrinterChars = size === "lg" ? 16 : 14;
-  const shortPrinterLabel = hasPrinter
+  const shortPrinterLabel = isPoolActive
+    ? `Pool (${poolConfig.enabledPrinters.length})`
+    : Boolean(printJob.printerName.trim())
     ? printJob.printerName.length > maxPrinterChars
       ? `${printJob.printerName.slice(0, maxPrinterChars - 1)}…`
       : printJob.printerName
     : "Select Printer";
+
+  const activeTrayProfile = printerProfiles.find(
+    (p) => p.printerName.toLowerCase() === printJob.printerName.toLowerCase()
+  );
+
+  const handleTogglePoolPrinter = async (target: string) => {
+    const exists = poolConfig.enabledPrinters.some(
+      (p) => p.toLowerCase() === target.toLowerCase()
+    );
+    const nextEnabled = exists
+      ? poolConfig.enabledPrinters.filter(
+          (p) => p.toLowerCase() !== target.toLowerCase()
+        )
+      : [...poolConfig.enabledPrinters, target];
+    const nextPool: PrinterPoolConfig = {
+      enabledPrinters: nextEnabled,
+      loadBalanceEnabled:
+        nextEnabled.length >= 2 ? poolConfig.loadBalanceEnabled : false,
+    };
+    try {
+      const snap = await chromaApi.updatePrinterPoolConfig(nextPool);
+      setPoolConfig(snap.poolConfig);
+      setPrinterProfiles(snap.printerProfiles);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const handleToggleLoadBalance = async (enabled: boolean) => {
+    try {
+      const snap = await chromaApi.updatePrinterPoolConfig({
+        ...poolConfig,
+        loadBalanceEnabled: enabled,
+      });
+      setPoolConfig(snap.poolConfig);
+      setPrinterProfiles(snap.printerProfiles);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const handleRefillActiveTray = async () => {
+    if (!printJob.printerName.trim()) return;
+    try {
+      await chromaApi.refillPrinterTray(printJob.printerName);
+      const snap = await chromaApi.getPrintQueueSnapshot();
+      setPrinterProfiles(snap.printerProfiles);
+      onStatusToast?.(`Refilled paper tray for ${printJob.printerName}`);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
 
   const handlePrimaryPrint = () => {
     if (!hasPrinter) {
@@ -289,7 +362,7 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
 
             <button
               type="button"
-              disabled={!hasPrinter}
+              disabled={!printJob.printerName.trim()}
               onClick={() => void handleOpenDriverProperties()}
               title="Open native OS Printing Preferences to inspect Photo Paper Type & Borderless options"
               className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#1c2836] hover:bg-[#243547] disabled:opacity-45 border border-[#2f4c6e] text-[#b8dbff] font-medium text-[10.5px] cursor-pointer transition-colors"
@@ -298,6 +371,79 @@ export const LivePrintCluster: React.FC<LivePrintClusterProps> = ({
               <span>Printer Driver Properties</span>
               <ExternalLink className="w-2.5 h-2.5 opacity-80 shrink-0" />
             </button>
+
+            {printJob.printerName.trim() && (
+              <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-[#171717] border border-[#313131] text-[10px]">
+                <span className="text-[#cfcfcf] tabular-nums">
+                  Tray:{" "}
+                  <strong
+                    className={
+                      activeTrayProfile &&
+                      activeTrayProfile.trayCapacity > 0 &&
+                      activeTrayProfile.remainingSheets < 5
+                        ? "text-[#ffb870]"
+                        : "text-[#89f0c2]"
+                    }
+                  >
+                    {activeTrayProfile
+                      ? `${activeTrayProfile.remainingSheets}/${activeTrayProfile.trayCapacity}`
+                      : "50/50"}
+                  </strong>{" "}
+                  sheets
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRefillActiveTray()}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#24362b] hover:bg-[#2d4537] border border-[#396249] text-[#9ef0c6] font-medium cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Refilled Tray</span>
+                </button>
+              </div>
+            )}
+
+            {printers.length >= 2 && (
+              <div className="p-2 rounded bg-[#191f27] border border-[#2e435c] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold text-[#d6e9ff]">
+                    Multi-Printer Pool
+                  </span>
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={poolConfig.loadBalanceEnabled}
+                      disabled={poolConfig.enabledPrinters.length < 2}
+                      onChange={(e) =>
+                        void handleToggleLoadBalance(e.target.checked)
+                      }
+                      className="accent-[#2680eb]"
+                    />
+                    <span className="text-[10px] text-[#9ef0c6]">
+                      Load Balance
+                    </span>
+                  </label>
+                </div>
+                {printers.map((p) => {
+                  const checked = poolConfig.enabledPrinters.some(
+                    (en) => en.toLowerCase() === p.name.toLowerCase()
+                  );
+                  return (
+                    <label
+                      key={p.name}
+                      className="flex items-center gap-1.5 text-[10px] text-[#dcdcdc] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => void handleTogglePoolPrinter(p.name)}
+                        className="accent-[#2680eb]"
+                      />
+                      <span className="truncate">{p.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">

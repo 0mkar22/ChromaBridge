@@ -3,17 +3,21 @@ import {
   ExternalLink,
   Eye,
   History,
+  Layers,
   Minus,
   Plus,
   Printer,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import type {
   PaperSizePreset,
+  PrinterCalibrationProfile,
   PrinterInfo,
+  PrinterPoolConfig,
   PrintFitMode,
   PrintJobConfig,
   PrintMediaType,
@@ -31,6 +35,7 @@ interface PrintModalProps {
     includeOverlays: boolean
   ) => Promise<void>;
   onOpenLastPrintPreview: (job: PrintJobConfig) => Promise<void>;
+  onOpenPrintQueue?: () => void;
   onStatusToast?: (msg: string, isError?: boolean) => void;
   onClose: () => void;
 }
@@ -43,12 +48,20 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   onPrint,
   onPreviewPrintFile,
   onOpenLastPrintPreview,
+  onOpenPrintQueue,
   onStatusToast,
   onClose,
 }) => {
   const [printers, setPrinters] = useState<PrinterInfo[]>([]);
   const [loadingPrinters, setLoadingPrinters] = useState<boolean>(true);
   const [printerError, setPrinterError] = useState<string | null>(null);
+  const [poolConfig, setPoolConfig] = useState<PrinterPoolConfig>({
+    enabledPrinters: [],
+    loadBalanceEnabled: false,
+  });
+  const [printerProfiles, setPrinterProfiles] = useState<
+    PrinterCalibrationProfile[]
+  >([]);
 
   const [printerName, setPrinterName] = useState<string>(defaultPrinterName);
   const [paperSize, setPaperSize] = useState<PaperSizePreset>(
@@ -71,8 +84,15 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     setLoadingPrinters(true);
     setPrinterError(null);
     try {
-      const list = await chromaApi.listPrinters();
+      const [list, snap] = await Promise.all([
+        chromaApi.listPrinters(),
+        chromaApi.getPrintQueueSnapshot().catch(() => null),
+      ]);
       setPrinters(list);
+      if (snap) {
+        setPoolConfig(snap.poolConfig);
+        setPrinterProfiles(snap.printerProfiles);
+      }
       if (list.length > 0) {
         const preferred =
           list.find((p) => p.name === defaultPrinterName) ??
@@ -129,9 +149,66 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     }
   };
 
+  const canSubmitPrint =
+    Boolean(printerName.trim()) ||
+    (poolConfig.loadBalanceEnabled && poolConfig.enabledPrinters.length > 0);
+
+  const activeTrayProfile = printerProfiles.find(
+    (p) => p.printerName.toLowerCase() === printerName.toLowerCase()
+  );
+
+  const handleTogglePoolPrinter = async (target: string) => {
+    const exists = poolConfig.enabledPrinters.some(
+      (p) => p.toLowerCase() === target.toLowerCase()
+    );
+    const nextEnabled = exists
+      ? poolConfig.enabledPrinters.filter(
+          (p) => p.toLowerCase() !== target.toLowerCase()
+        )
+      : [...poolConfig.enabledPrinters, target];
+    const nextPool: PrinterPoolConfig = {
+      enabledPrinters: nextEnabled,
+      loadBalanceEnabled:
+        nextEnabled.length >= 2 ? poolConfig.loadBalanceEnabled : false,
+    };
+    try {
+      const snap = await chromaApi.updatePrinterPoolConfig(nextPool);
+      setPoolConfig(snap.poolConfig);
+      setPrinterProfiles(snap.printerProfiles);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const handleToggleLoadBalance = async (enabled: boolean) => {
+    const nextPool: PrinterPoolConfig = {
+      ...poolConfig,
+      loadBalanceEnabled: enabled,
+    };
+    try {
+      const snap = await chromaApi.updatePrinterPoolConfig(nextPool);
+      setPoolConfig(snap.poolConfig);
+      setPrinterProfiles(snap.printerProfiles);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
+  const handleRefillActiveTray = async () => {
+    if (!printerName.trim()) return;
+    try {
+      await chromaApi.refillPrinterTray(printerName);
+      const snap = await chromaApi.getPrintQueueSnapshot();
+      setPrinterProfiles(snap.printerProfiles);
+      onStatusToast?.(`Refilled paper tray for ${printerName}`);
+    } catch (err) {
+      onStatusToast?.(String(err), true);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!printerName.trim()) return;
+    if (!canSubmitPrint) return;
     setSubmitting(true);
     try {
       await onPrint(buildJob(), includeOverlays);
@@ -215,6 +292,83 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               <span>Printer Driver Properties</span>
               <ExternalLink className="w-3 h-3 opacity-80 shrink-0" />
             </button>
+
+            {/* Paper Tray Sheet Counter */}
+            {printerName.trim() && (
+              <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#181818] border border-[#323232] text-[10.5px]">
+                <span className="text-[#cfcfcf] tabular-nums">
+                  Paper Tray:{" "}
+                  <strong
+                    className={
+                      activeTrayProfile &&
+                      activeTrayProfile.trayCapacity > 0 &&
+                      activeTrayProfile.remainingSheets < 5
+                        ? "text-[#ffb870]"
+                        : "text-[#89f0c2]"
+                    }
+                  >
+                    {activeTrayProfile
+                      ? `${activeTrayProfile.remainingSheets} / ${activeTrayProfile.trayCapacity}`
+                      : "50 / 50"}{" "}
+                    sheets
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRefillActiveTray()}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#24362b] hover:bg-[#2d4537] border border-[#396249] text-[#9ef0c6] font-medium cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Refilled Tray</span>
+                </button>
+              </div>
+            )}
+
+            {/* Multi-Printer Load Balancing */}
+            {printers.length >= 2 && (
+              <div className="p-2 rounded bg-[#191f27] border border-[#2e435c] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10.5px] font-semibold text-[#d6e9ff]">
+                    Dual / Multi-Printer Pool
+                  </span>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={poolConfig.loadBalanceEnabled}
+                      disabled={poolConfig.enabledPrinters.length < 2}
+                      onChange={(e) =>
+                        void handleToggleLoadBalance(e.target.checked)
+                      }
+                      className="accent-[#2680eb]"
+                    />
+                    <span className="text-[10.5px] font-medium text-[#9ef0c6]">
+                      Load Balance
+                    </span>
+                  </label>
+                </div>
+                <div className="max-h-[96px] overflow-y-auto space-y-1">
+                  {printers.map((p) => {
+                    const checked = poolConfig.enabledPrinters.some(
+                      (en) => en.toLowerCase() === p.name.toLowerCase()
+                    );
+                    return (
+                      <label
+                        key={p.name}
+                        className="flex items-center gap-1.5 text-[10.5px] text-[#dcdcdc] cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => void handleTogglePoolPrinter(p.name)}
+                          className="accent-[#2680eb]"
+                        />
+                        <span className="truncate">{p.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Paper Size Preset */}
@@ -347,22 +501,39 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-1.5 px-3 py-2 bg-[#1d1d1d] border-t border-[#333333] shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-2.5 py-1 rounded bg-[#2d2d2d] hover:bg-[#383838] text-[#d6d6d6] text-[11px] cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={submitting || !printerName.trim()}
-            className="flex items-center gap-1.5 px-3 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11px] cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>{submitting ? "Sending..." : "Print Now"}</span>
-          </button>
+        <div className="flex items-center justify-between gap-1.5 px-3 py-2 bg-[#1d1d1d] border-t border-[#333333] shrink-0">
+          {onOpenPrintQueue ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenPrintQueue();
+              }}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-[#262626] hover:bg-[#323232] border border-[#3d3d3d] text-[#cfe4ff] text-[10.5px] font-medium cursor-pointer"
+            >
+              <Layers className="w-3 h-3 text-[#75b8ff]" />
+              <span>Queue & Calibration</span>
+            </button>
+          ) : (
+            <div />
+          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-2.5 py-1 rounded bg-[#2d2d2d] hover:bg-[#383838] text-[#d6d6d6] text-[11px] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || !canSubmitPrint}
+              className="flex items-center gap-1.5 px-3 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11px] cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{submitting ? "Queuing..." : "Print Now"}</span>
+            </button>
+          </div>
         </div>
       </form>
     </div>

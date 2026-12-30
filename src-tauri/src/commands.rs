@@ -5,6 +5,7 @@ use crate::batch_processor::{
 use crate::camera_devices::{list_os_usb_cameras, UsbCameraDevice};
 use crate::camera_watcher::{
     detect_dcim_folders as scan_dcim_folders, grade_composite_and_save_photo,
+    grade_single_photo_f32, resolve_unique_output_path, save_rgba8_to_disk,
     spawn_live_camera_watcher, LiveCaptureDynamicSettings, LiveCaptureStartRequest,
     LiveCaptureStatus, LiveExportFormat,
 };
@@ -30,18 +31,26 @@ use crate::overlay_engine::{
     load_event_overlay_preset, render_crisp_qr_card, save_event_overlay_preset,
     OverlayAssetPreview, OverlayConfig, OverlayPresetMeta, PreparedOverlayCache, QrPreviewPayload,
 };
+use crate::photobooth_layout::{
+    assemble_photobooth_sheet_300dpi, PhotoBoothLayoutKind, PhotoBoothSheetOptions,
+};
 use crate::preset_manager::{
     delete_custom_lut_in_dir, delete_custom_preset_in_dir, import_custom_lut_in_dir,
     list_custom_luts_in_dir, list_custom_presets_in_dir, resolve_custom_lut_cached,
     save_custom_preset_in_dir, CustomLutMeta, CustomPreset,
 };
+use crate::print_calibration::{
+    load_calibrations_from_dir, refill_tray_in_dir, set_tray_capacity_in_dir,
+    upsert_calibration_in_dir, PrinterCalibrationProfile,
+};
 use crate::print_manager::{
     compute_cover_crop_rect, flatten_rgba8_to_opaque_white_rgb8, list_system_printers,
-    open_printer_driver_properties_dialog, prepare_clean_print_ready_file, print_ready_spool_file,
+    open_printer_driver_properties_dialog, prepare_clean_print_ready_file,
     resolve_print_is_landscape, save_rgb8_jpeg_with_srgb_icc, PaperSizePreset,
     PrintExecutionReport, PrintFitMode, PrintJobConfig, PrintOrientation, PrinterInfo,
     LAST_PRINT_READY_FILENAME,
 };
+use crate::print_queue::{PrintQueueJob, PrintQueueSnapshot, PrinterPoolConfig};
 use crate::session_manager::{
     create_session_in_dir, delete_session_in_dir, list_sessions_in_dir, load_session_in_dir,
     update_session_in_dir, CreateEventSessionRequest, EventGradePreset, EventSession,
@@ -1073,6 +1082,8 @@ pub async fn save_live_photo(
         _ => None,
     };
 
+    let print_queue = Arc::clone(&state.print_queue);
+
     tauri::async_runtime::spawn_blocking(move || {
         let src = PathBuf::from(request.source_path.trim());
         let out_dir = PathBuf::from(request.output_dir.trim());
@@ -1090,10 +1101,14 @@ pub async fn save_live_photo(
         )?;
 
         let mut printed = false;
-        if request.settings.auto_print {
+        if request.settings.auto_print && !request.settings.suppress_individual_auto_print {
             if let Some(print_cfg) = request.settings.print_config.as_ref() {
-                if !print_cfg.printer_name.trim().is_empty() {
-                    crate::print_manager::print_image_file(&saved_path, print_cfg)?;
+                if print_queue.can_route_job(print_cfg) {
+                    let label = saved_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("live_photo.jpg");
+                    print_queue.enqueue_source_image_file(&saved_path, label, print_cfg)?;
                     printed = true;
                 }
             }
@@ -1272,7 +1287,10 @@ async fn build_verified_print_ready_file(
     };
 
     let spool_dir = temp_print_dir()?;
-    let ready_path = spool_dir.join(LAST_PRINT_READY_FILENAME);
+    let ready_path = spool_dir.join(format!(
+        "cb_ready_{}.jpg",
+        &Uuid::new_v4().to_string()[..10]
+    ));
 
     // Fallback to `already_rendered_path` ONLY when neither an ungraded `source_path` nor an active canvas proxy exists
     if resolved_src.is_none() && fallback_proxy.is_none() {
@@ -1435,6 +1453,9 @@ async fn build_verified_print_ready_file(
     if let Ok(mut lp) = state.last_print_file.lock() {
         *lp = Some(ready_path.clone());
     }
+    if let Ok(sd) = temp_print_dir() {
+        let _ = std::fs::copy(&ready_path, sd.join(LAST_PRINT_READY_FILENAME));
+    }
     Ok(ready_path)
 }
 
@@ -1526,6 +1547,31 @@ fn persist_printer_selection_settings(job: &PrintJobConfig, app: &AppHandle, sta
     }
 }
 
+fn resolve_print_job_label(request: &PrintImageRequest, state: &AppState) -> String {
+    if let Some(src) = request
+        .source_path
+        .as_deref()
+        .and_then(|p| Path::new(p.trim()).file_name().and_then(|n| n.to_str()))
+        .filter(|s| !s.is_empty())
+    {
+        return src.to_string();
+    }
+    if let Some(saved) = request
+        .already_rendered_path
+        .as_deref()
+        .and_then(|p| Path::new(p.trim()).file_name().and_then(|n| n.to_str()))
+        .filter(|s| !s.is_empty())
+    {
+        return saved.to_string();
+    }
+    state
+        .active_image
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.source_label.clone()))
+        .unwrap_or_else(|| "Photo Print".to_string())
+}
+
 #[tauri::command]
 pub async fn print_image(
     request: PrintImageRequest,
@@ -1533,13 +1579,34 @@ pub async fn print_image(
     state: State<'_, AppState>,
 ) -> Result<PrintExecutionReport, String> {
     persist_printer_selection_settings(&request.print_job, &app, &state);
-
+    let label = resolve_print_job_label(&request, &state);
     let ready_path = build_verified_print_ready_file(&request, &app, &state).await?;
-    let job_cfg = request.print_job.clone();
+    let queued = state
+        .print_queue
+        .enqueue_ready_file(&ready_path, &label, &request.print_job)?;
+    let borderless_req = request.print_job.fit_mode == PrintFitMode::FillBorderless;
+    Ok(PrintExecutionReport {
+        printer_name: queued.target_printer,
+        borderless_requested: borderless_req,
+        borderless_applied: borderless_req,
+        effective_media_size: None,
+        effective_media_type: None,
+        warning: None,
+    })
+}
 
-    tauri::async_runtime::spawn_blocking(move || print_ready_spool_file(&ready_path, &job_cfg))
-        .await
-        .map_err(|e| format!("Print task join error: {e}"))?
+#[tauri::command]
+pub async fn enqueue_print_job(
+    request: PrintImageRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueJob, String> {
+    persist_printer_selection_settings(&request.print_job, &app, &state);
+    let label = resolve_print_job_label(&request, &state);
+    let ready_path = build_verified_print_ready_file(&request, &app, &state).await?;
+    state
+        .print_queue
+        .enqueue_ready_file(&ready_path, &label, &request.print_job)
 }
 
 /// Renders the exact print-ready 24-bit sRGB file (without launching any external photo viewer)
@@ -1594,7 +1661,7 @@ pub async fn get_last_print_preview(
     .map_err(|e| format!("Last print preview join error: {e}"))?
 }
 
-/// Dispatches an already-previewed print file directly to the printer without re-rendering.
+/// Dispatches an already-previewed print file directly onto the production print queue without re-rendering.
 #[tauri::command]
 pub async fn print_existing_preview_file(
     file_path: String,
@@ -1604,9 +1671,49 @@ pub async fn print_existing_preview_file(
 ) -> Result<PrintExecutionReport, String> {
     persist_printer_selection_settings(&print_job, &app, &state);
     let ready_path = PathBuf::from(file_path.trim());
-    tauri::async_runtime::spawn_blocking(move || print_ready_spool_file(&ready_path, &print_job))
-        .await
-        .map_err(|e| format!("Direct preview print join error: {e}"))?
+    let label = state
+        .active_image
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.source_label.clone()))
+        .unwrap_or_else(|| "Preview Print".to_string());
+    let queued = state
+        .print_queue
+        .enqueue_ready_file(&ready_path, &label, &print_job)?;
+    let borderless_req = print_job.fit_mode == PrintFitMode::FillBorderless;
+    Ok(PrintExecutionReport {
+        printer_name: queued.target_printer,
+        borderless_requested: borderless_req,
+        borderless_applied: borderless_req,
+        effective_media_size: None,
+        effective_media_type: None,
+        warning: None,
+    })
+}
+
+#[tauri::command]
+pub async fn enqueue_existing_print_file(
+    file_path: String,
+    label: Option<String>,
+    print_job: PrintJobConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueJob, String> {
+    persist_printer_selection_settings(&print_job, &app, &state);
+    let src_path = PathBuf::from(file_path.trim());
+    let resolved_label = label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "Photo Print".to_string());
+    state
+        .print_queue
+        .enqueue_source_image_file(&src_path, &resolved_label, &print_job)
 }
 
 /// Launches the selected printer's native Windows Printing Preferences / macOS Printers settings dialog.
@@ -1943,7 +2050,7 @@ pub async fn process_camera_snapshot(
     let explicit_print = request
         .print_override
         .clone()
-        .filter(|p| !p.printer_name.trim().is_empty());
+        .filter(|p| state.print_queue.can_route_job(p));
 
     if (!request.auto_save || out_dir_opt.is_none()) && explicit_print.is_none() {
         return Ok(SnapshotCaptureResult {
@@ -1979,6 +2086,8 @@ pub async fn process_camera_snapshot(
     // Construct pseudo path with clean_label so output stem & QR `{filename}`/`{stem}` use `LiveSnap_0001.jpg`!
     let logical_src_path = spool_dir.join(&clean_label);
 
+    let print_queue = Arc::clone(&state.print_queue);
+
     let (saved_path_opt, clean_path, resolved_qr_url, printed, print_error) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             std::fs::create_dir_all(&target_dir).map_err(|e| {
@@ -2000,7 +2109,7 @@ pub async fn process_camera_snapshot(
             )?;
 
             let effective_print_cfg = explicit_print.as_ref().or_else(|| {
-                if settings.auto_print {
+                if settings.auto_print && !settings.suppress_individual_auto_print {
                     settings.print_config.as_ref()
                 } else {
                     None
@@ -2010,8 +2119,12 @@ pub async fn process_camera_snapshot(
             let mut did_print = false;
             let mut p_err = None;
             if let Some(p_cfg) = effective_print_cfg {
-                if !p_cfg.printer_name.trim().is_empty() {
-                    match crate::print_manager::print_image_file(&rendered_path, p_cfg) {
+                if print_queue.can_route_job(p_cfg) {
+                    match print_queue.enqueue_source_image_file(
+                        &rendered_path,
+                        &clean_label,
+                        p_cfg,
+                    ) {
                         Ok(_) => did_print = true,
                         Err(e) => p_err = Some(e),
                     }
@@ -2369,4 +2482,341 @@ pub async fn delete_custom_preset(id: String, app: AppHandle) -> Result<(), Stri
         .app_data_dir()
         .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
     delete_custom_preset_in_dir(&app_dir, &id)
+}
+
+// --- Feature 7: Production Print Queue, Multi-Printer Pool, Calibration & Paper Trays ---
+
+#[tauri::command]
+pub async fn get_print_queue_snapshot(
+    state: State<'_, AppState>,
+) -> Result<PrintQueueSnapshot, String> {
+    Ok(state.print_queue.snapshot())
+}
+
+#[tauri::command]
+pub async fn retry_print_job(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueJob, String> {
+    state.print_queue.retry_job(job_id.trim())
+}
+
+#[tauri::command]
+pub async fn reprint_completed_job(
+    job_id: String,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueJob, String> {
+    state.print_queue.reprint_job(job_id.trim())
+}
+
+#[tauri::command]
+pub async fn cancel_pending_print_jobs(
+    job_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let clean = job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(state.print_queue.cancel_pending(clean))
+}
+
+#[tauri::command]
+pub async fn clear_completed_print_jobs(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.print_queue.clear_completed())
+}
+
+#[tauri::command]
+pub async fn update_printer_pool_config(
+    config: PrinterPoolConfig,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueSnapshot, String> {
+    state.print_queue.update_pool_config(config)
+}
+
+#[tauri::command]
+pub async fn list_printer_calibrations(
+    app: AppHandle,
+) -> Result<Vec<PrinterCalibrationProfile>, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    Ok(load_calibrations_from_dir(&app_dir))
+}
+
+#[tauri::command]
+pub async fn save_printer_calibration(
+    profile: PrinterCalibrationProfile,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrinterCalibrationProfile, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let saved = upsert_calibration_in_dir(&app_dir, profile)?;
+    state.print_queue.notify_calibration_or_tray_changed();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn set_printer_tray_capacity(
+    printer_name: String,
+    capacity: u32,
+    refill_now: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrinterCalibrationProfile, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let updated =
+        set_tray_capacity_in_dir(&app_dir, &printer_name, capacity, refill_now.unwrap_or(false))?;
+    state.print_queue.notify_calibration_or_tray_changed();
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn refill_printer_tray(
+    printer_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrinterCalibrationProfile, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let updated = refill_tray_in_dir(&app_dir, &printer_name)?;
+    state.print_queue.notify_calibration_or_tray_changed();
+    Ok(updated)
+}
+
+// --- Feature 8: Multi-Shot 300 DPI Photo Booth Layouts ---
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposePhotoBoothRequest {
+    pub pose_paths: Vec<String>,
+    pub options: PhotoBoothSheetOptions,
+    pub output_dir: Option<String>,
+    pub shot_index: usize,
+    pub settings: LiveCaptureDynamicSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposePhotoBoothResult {
+    pub shot_index: usize,
+    pub file_name: String,
+    pub source_path: String,
+    pub thumb_data_url: String,
+    pub image_payload: LoadedImagePayload,
+    pub saved_path: Option<String>,
+    pub resolved_qr_url: Option<String>,
+    pub queued_print_job: Option<PrintQueueJob>,
+    pub print_error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn compose_photobooth_sheet(
+    request: ComposePhotoBoothRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ComposePhotoBoothResult, String> {
+    if request.pose_paths.is_empty() {
+        return Err("Capture at least one pose before assembling a Photo Booth sheet.".to_string());
+    }
+
+    let ref_stats = state
+        .active_reference
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.stats)));
+
+    let custom_lut = match &request.settings.grade {
+        GradeSpec::CustomLut { lut_id, .. } => app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| resolve_custom_lut_cached(lut_id, &dir, &state).ok())
+            .map(|(_, l)| l),
+        _ => None,
+    };
+
+    let spool_dir = temp_print_dir()?;
+    let print_queue = Arc::clone(&state.print_queue);
+    let shot_idx = request.shot_index.max(1);
+    let out_dir_opt = request
+        .output_dir
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let layout_tag = match request.options.layout {
+        PhotoBoothLayoutKind::SingleShot => "Single",
+        PhotoBoothLayoutKind::TwoUp => "2Up",
+        PhotoBoothLayoutKind::FourUpGrid => "4Up",
+        PhotoBoothLayoutKind::DoubleStrip => "Strip2x6",
+    };
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let ext = match request.settings.export_format {
+        LiveExportFormat::Jpeg => "jpg",
+        LiveExportFormat::Png => "png",
+    };
+    let stem = format!("Booth_{layout_tag}_{ts}");
+
+    let (
+        ungraded_spool_path,
+        ungraded_sheet_rgb,
+        final_file_name,
+        saved_path_opt,
+        resolved_qr_url,
+        queued_print_job,
+        print_error,
+    ) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let mut raw_poses = Vec::with_capacity(request.pose_paths.len());
+        let mut graded_poses = Vec::with_capacity(request.pose_paths.len());
+
+        for p_str in &request.pose_paths {
+            let p = Path::new(p_str.trim());
+            let has_exif_rot = crate::tether::orientation::file_has_non_zero_exif_orientation(p);
+            let mut decoded = crate::color_engine::raw_decoder::decode_any_image_f32(p)?;
+            if !has_exif_rot && request.settings.manual_rotation_deg % 360 != 0 {
+                decoded = decoded.rotate_cw(request.settings.manual_rotation_deg);
+            }
+            let graded = grade_single_photo_f32(
+                decoded.clone(),
+                &request.settings,
+                ref_stats.as_deref(),
+                custom_lut.as_deref(),
+            );
+            raw_poses.push(decoded);
+            graded_poses.push(graded);
+        }
+
+        // Assemble ungraded 1200x1800 sheet for Before/After live canvas parity (avoiding double-grading on screen)
+        let (ungraded_rgba, _) =
+            assemble_photobooth_sheet_300dpi(&raw_poses, &request.options, None, &stem, shot_idx)?;
+        let ungraded_rgb = flatten_rgba8_to_opaque_white_rgb8(&ungraded_rgba);
+        let ungraded_spool = spool_dir.join(format!(
+            "booth_raw_{}.jpg",
+            &Uuid::new_v4().to_string()[..10]
+        ));
+        save_rgb8_jpeg_with_srgb_icc(&ungraded_rgb, &ungraded_spool, 96)?;
+
+        let target_dir = out_dir_opt
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| spool_dir.clone());
+        std::fs::create_dir_all(&target_dir).map_err(|e| {
+            format!(
+                "Failed creating Photo Booth output folder '{}': {e}",
+                target_dir.display()
+            )
+        })?;
+        let dest_path = resolve_unique_output_path(&target_dir, &stem, ext);
+        let out_file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Booth.jpg")
+            .to_string();
+
+        // Assemble per-pose graded 1200x1800 sheet + composite PNG Booth Frame, Logo & Crisp QR
+        let (final_rgba, qr_url) = assemble_photobooth_sheet_300dpi(
+            &graded_poses,
+            &request.options,
+            Some(&request.settings.overlay),
+            &out_file_name,
+            shot_idx,
+        )?;
+        save_rgba8_to_disk(
+            &final_rgba,
+            &dest_path,
+            request.settings.export_format,
+            request.settings.jpeg_quality,
+        )?;
+
+        let mut queued_job = None;
+        let mut p_err = None;
+        if request.settings.auto_print {
+            let mut booth_print_cfg = request
+                .settings
+                .print_config
+                .clone()
+                .unwrap_or(PrintJobConfig {
+                    printer_name: String::new(),
+                    paper_size: PaperSizePreset::Size4x6,
+                    fit_mode: PrintFitMode::FillBorderless,
+                    orientation: PrintOrientation::Portrait,
+                    copies: 1,
+                    media_type: crate::print_manager::PrintMediaType::AutoPhoto,
+                });
+            // Photo booth composites are exact 300-DPI 4x6 sheets
+            booth_print_cfg.paper_size = PaperSizePreset::Size4x6;
+            booth_print_cfg.fit_mode = PrintFitMode::FillBorderless;
+
+            if print_queue.can_route_job(&booth_print_cfg) {
+                match print_queue.enqueue_source_image_file(
+                    &dest_path,
+                    &out_file_name,
+                    &booth_print_cfg,
+                ) {
+                    Ok(j) => queued_job = Some(j),
+                    Err(e) => p_err = Some(e),
+                }
+            }
+        }
+
+        let persisted = if out_dir_opt.is_some() {
+            Some(dest_path)
+        } else {
+            let _ = std::fs::remove_file(&dest_path);
+            None
+        };
+
+        Ok((
+            ungraded_spool,
+            ungraded_rgb,
+            out_file_name,
+            persisted,
+            qr_url,
+            queued_job,
+            p_err,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Photo Booth assembly task error: {e}"))??;
+
+    let orig_w = ungraded_sheet_rgb.width();
+    let orig_h = ungraded_sheet_rgb.height();
+    let thumb_rgb = DynamicImage::ImageRgb8(ungraded_sheet_rgb.clone())
+        .thumbnail(220, 220)
+        .to_rgb8();
+    let (_, thumb_data_url) = encode_rgb8_jpeg_data_url(&thumb_rgb, 84)?;
+
+    let source_path_str = ungraded_spool_path.to_string_lossy().to_string();
+    let image_payload = store_loaded_target(
+        ungraded_sheet_rgb,
+        orig_w,
+        orig_h,
+        final_file_name.clone(),
+        Some(source_path_str.clone()),
+        false,
+        Vec::new(),
+        &state,
+    )?;
+
+    Ok(ComposePhotoBoothResult {
+        shot_index: shot_idx,
+        file_name: final_file_name,
+        source_path: source_path_str,
+        thumb_data_url,
+        image_payload,
+        saved_path: saved_path_opt.map(|p| p.to_string_lossy().to_string()),
+        resolved_qr_url,
+        queued_print_job,
+        print_error,
+    })
 }

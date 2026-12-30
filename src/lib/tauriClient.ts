@@ -33,11 +33,18 @@ import type {
   OverlayAssetPreview,
   OverlayConfig,
   OverlayPresetMeta,
+  PhotoBoothSheetOptions,
   PreviewLutPayload,
+  ComposePhotoBoothResult,
+  PrinterCalibrationProfile,
   PrintExecutionReport,
   PrinterInfo,
+  PrinterPoolConfig,
+  PrintJobCompletedEvent,
   PrintJobConfig,
   PrintPreviewPayload,
+  PrintQueueJob,
+  PrintQueueSnapshot,
   QrEcLevel,
   QrPreviewPayload,
   ReferenceAnalysisPayload,
@@ -395,6 +402,105 @@ export const chromaApi = {
 
   openPrinterDriverProperties: (printerName: string) =>
     invoke<void>("open_printer_driver_properties", { printerName }),
+
+  enqueuePrintJob: (params: {
+    alreadyRenderedPath?: string | null;
+    sourcePath?: string | null;
+    grade: GradeSpec;
+    fineTune: FineTuneParams;
+    overlay?: OverlayConfig | null;
+    crop?: CropStraightenParams | null;
+    printJob: PrintJobConfig;
+    rotationDeg?: number;
+    shotIndex?: number;
+  }) =>
+    invoke<PrintQueueJob>("enqueue_print_job", {
+      request: {
+        alreadyRenderedPath: params.alreadyRenderedPath ?? null,
+        sourcePath: params.sourcePath ?? null,
+        grade: params.grade,
+        fineTune: params.fineTune,
+        overlay: params.overlay ?? null,
+        crop: params.crop ?? null,
+        printJob: params.printJob,
+        rotationDeg: params.rotationDeg ?? 0,
+        shotIndex: params.shotIndex ?? 1,
+      },
+    }),
+
+  enqueueExistingPrintFile: (
+    filePath: string,
+    printJob: PrintJobConfig,
+    label?: string | null
+  ) =>
+    invoke<PrintQueueJob>("enqueue_existing_print_file", {
+      filePath,
+      label: label ?? null,
+      printJob,
+    }),
+
+  getPrintQueueSnapshot: () =>
+    invoke<PrintQueueSnapshot>("get_print_queue_snapshot"),
+
+  retryPrintJob: (jobId: string) =>
+    invoke<PrintQueueJob>("retry_print_job", { jobId }),
+
+  reprintCompletedJob: (jobId: string) =>
+    invoke<PrintQueueJob>("reprint_completed_job", { jobId }),
+
+  cancelPendingPrintJobs: (jobId?: string | null) =>
+    invoke<number>("cancel_pending_print_jobs", { jobId: jobId ?? null }),
+
+  clearCompletedPrintJobs: () =>
+    invoke<number>("clear_completed_print_jobs"),
+
+  updatePrinterPoolConfig: (config: PrinterPoolConfig) =>
+    invoke<PrintQueueSnapshot>("update_printer_pool_config", { config }),
+
+  listPrinterCalibrations: () =>
+    invoke<PrinterCalibrationProfile[]>("list_printer_calibrations"),
+
+  savePrinterCalibration: (profile: PrinterCalibrationProfile) =>
+    invoke<PrinterCalibrationProfile>("save_printer_calibration", { profile }),
+
+  setPrinterTrayCapacity: (
+    printerName: string,
+    capacity: number,
+    refillNow = false
+  ) =>
+    invoke<PrinterCalibrationProfile>("set_printer_tray_capacity", {
+      printerName,
+      capacity: Math.max(0, Math.round(capacity)),
+      refillNow,
+    }),
+
+  refillPrinterTray: (printerName: string) =>
+    invoke<PrinterCalibrationProfile>("refill_printer_tray", { printerName }),
+
+  composePhotoboothSheet: (params: {
+    posePaths: string[];
+    options: PhotoBoothSheetOptions;
+    outputDir: string | null;
+    shotIndex: number;
+    settings: LiveCaptureDynamicSettings;
+  }) =>
+    invoke<ComposePhotoBoothResult>("compose_photobooth_sheet", {
+      request: params,
+    }),
+
+  onPrintQueueUpdated: (
+    handler: (snap: PrintQueueSnapshot) => void
+  ): Promise<UnlistenFn> =>
+    listen<PrintQueueSnapshot>("print-queue-updated", (e) =>
+      handler(e.payload)
+    ),
+
+  onPrintJobCompleted: (
+    handler: (ev: PrintJobCompletedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<PrintJobCompletedEvent>("print-job-completed", (e) =>
+      handler(e.payload)
+    ),
 
   // --- Feature 5: Event Session Manager ---
 

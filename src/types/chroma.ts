@@ -361,6 +361,7 @@ export interface LiveCaptureDynamicSettings {
   autoPrint: boolean;
   printConfig: PrintJobConfig | null;
   manualRotationDeg?: number;
+  suppressIndividualAutoPrint?: boolean;
 }
 
 export interface LiveCaptureStartRequest {
@@ -674,3 +675,103 @@ export interface CreateEventSessionRequest {
 }
 
 export type WorkspaceTab = "edit" | "reference" | "live" | "batch";
+
+// --- Phase 11: Multi-Printer Print Queue, Calibration, Paper-Tray & Photo Booth Types ---
+
+export type PrintQueueJobStatus =
+  | "queued"
+  | "printing"
+  | "completed"
+  | "failed";
+
+export interface PrinterPoolConfig {
+  enabledPrinters: string[];
+  loadBalanceEnabled: boolean;
+}
+
+export interface PrinterCalibrationProfile {
+  printerName: string;
+  brightnessTrim: number;
+  contrastTrim: number;
+  temperatureTrim: number;
+  tintTrim: number;
+  mediaTypeOverride: PrintMediaType | null;
+  trayCapacity: number;
+  remainingSheets: number;
+}
+
+export interface TrayConsumptionReport {
+  printerName: string;
+  copiesConsumed: number;
+  trayCapacity: number;
+  remainingSheets: number;
+  lowPaperAlert: boolean;
+}
+
+export interface PrintQueueJob {
+  id: string;
+  label: string;
+  status: PrintQueueJobStatus;
+  targetPrinter: string;
+  copies: number;
+  paperSize: PaperSizePreset;
+  fitMode: PrintFitMode;
+  orientation: PrintOrientation;
+  mediaType: PrintMediaType;
+  thumbDataUrl: string;
+  spoolBasePath: string;
+  borderlessApplied: boolean | null;
+  errorReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PrintQueueCounts {
+  queued: number;
+  printing: number;
+  completed: number;
+  failed: number;
+}
+
+export interface PrintQueueSnapshot {
+  jobs: PrintQueueJob[];
+  poolConfig: PrinterPoolConfig;
+  printerProfiles: PrinterCalibrationProfile[];
+  counts: PrintQueueCounts;
+}
+
+export interface PrintJobCompletedEvent {
+  jobId: string;
+  label: string;
+  printerName: string;
+  copies: number;
+  borderlessApplied: boolean;
+  trayReport: TrayConsumptionReport;
+  updatedSession: EventSession | null;
+}
+
+export type PhotoBoothLayoutKind =
+  | "single_shot"
+  | "two_up"
+  | "four_up_grid"
+  | "double_strip";
+
+export type PhotoBoothCountdownSec = 0 | 3 | 5;
+
+export interface PhotoBoothSheetOptions {
+  layout: PhotoBoothLayoutKind;
+  backgroundHex: string;
+  drawCenterCutMarks: boolean;
+}
+
+export interface ComposePhotoBoothResult {
+  shotIndex: number;
+  fileName: string;
+  sourcePath: string;
+  thumbDataUrl: string;
+  imagePayload: LoadedImagePayload;
+  savedPath: string | null;
+  resolvedQrUrl: string | null;
+  queuedPrintJob: PrintQueueJob | null;
+  printError: string | null;
+}
