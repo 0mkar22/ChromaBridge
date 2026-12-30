@@ -12,14 +12,18 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  CloudOff,
   Crop,
   Eye,
   FolderOpen,
   ImagePlus,
+  Loader2,
   Minus,
   MoveHorizontal,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Save,
@@ -47,6 +51,7 @@ import {
   type CropStraightenParams,
   type CullFilterMode,
   type FineTuneParams,
+  type GDriveUploadJob,
   type LiveFilmstripItem,
   type LoadedImagePayload,
   type OverlayConfig,
@@ -117,6 +122,10 @@ interface LutPreviewCanvasProps {
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
+  gdriveJobsBySource?: Record<string, GDriveUploadJob>;
+  gdrivePendingCount?: number;
+  onRetryGDriveUpload?: (jobOrSourceKey: string) => void;
+  onRetryAllGDriveUploads?: () => void;
   onReturnToLiveView?: () => void;
 }
 
@@ -212,6 +221,10 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
+  gdriveJobsBySource = {},
+  gdrivePendingCount = 0,
+  onRetryGDriveUpload,
+  onRetryAllGDriveUploads,
   onReturnToLiveView,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1657,6 +1670,18 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {gdrivePendingCount > 0 && onRetryAllGDriveUploads && (
+                <button
+                  type="button"
+                  onClick={onRetryAllGDriveUploads}
+                  title="Retry all pending or failed Google Drive photo uploads"
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#1f344d] hover:bg-[#284463] border border-[#3a628f] text-[#cce4ff] text-[10px] font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  <span>Retry All Pending ({gdrivePendingCount})</span>
+                </button>
+              )}
+
               <span className="hidden xl:inline text-[#9c9c9c]">
                 Keys: 1–5 Star · X Reject · ←/→ Navigate
               </span>
@@ -1696,6 +1721,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                   const cull = photoCullMap[shot.sourcePath];
                   const isRejected = Boolean(cull?.rejected);
                   const rating = cull?.rating ?? 0;
+                  const uploadJob =
+                    gdriveJobsBySource[shot.sourcePath] ??
+                    (shot.savedPath
+                      ? gdriveJobsBySource[shot.savedPath]
+                      : undefined);
                   return (
                     <div
                       key={`${shot.shotIndex}-${shot.sourcePath}`}
@@ -1725,6 +1755,50 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                       <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/78 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
                         #{String(shot.shotIndex).padStart(3, "0")}
                       </span>
+
+                      {/* Google Drive Upload Status Badge */}
+                      {uploadJob && (
+                        uploadJob.status === "failed" ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRetryGDriveUpload?.(uploadJob.id);
+                            }}
+                            title={`Failed: ${
+                              uploadJob.errorReason ?? "Upload error"
+                            } — click to retry`}
+                            className="absolute top-0.5 left-9 px-1 py-0.2 rounded-xs bg-[#6b1e23]/95 hover:bg-[#8a262c] text-[#ffc4c8] text-[7.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            <span>Retry</span>
+                          </button>
+                        ) : uploadJob.status === "uploading" ? (
+                          <span
+                            title="Uploading to Google Drive..."
+                            className="absolute top-0.5 left-9 px-1 py-0.2 rounded-xs bg-[#18385c]/92 text-[#9fd0ff] text-[7.5px] font-semibold flex items-center gap-0.5 pointer-events-none"
+                          >
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          </span>
+                        ) : uploadJob.status === "queued_offline" ? (
+                          <span
+                            title={
+                              uploadJob.errorReason ??
+                              "Queued offline — will upload automatically"
+                            }
+                            className="absolute top-0.5 left-9 px-1 py-0.2 rounded-xs bg-[#4a3519]/92 text-[#ffd093] text-[7.5px] font-semibold flex items-center gap-0.5 pointer-events-none"
+                          >
+                            <CloudOff className="w-2.5 h-2.5" />
+                          </span>
+                        ) : (
+                          <span
+                            title="Uploaded to Google Drive"
+                            className="absolute top-0.5 left-9 px-1 py-0.2 rounded-xs bg-[#164230]/92 text-[#89f0c2] text-[7.5px] font-semibold flex items-center gap-0.5 pointer-events-none"
+                          >
+                            <Cloud className="w-2.5 h-2.5" />
+                          </span>
+                        )
+                      )}
 
                       {isRejected ? (
                         <span className="absolute bottom-0.5 left-0.5 px-1 py-0.2 rounded-xs bg-[#4e1d21]/92 text-[#ff9fa4] text-[8px] font-semibold flex items-center gap-0.5 pointer-events-none">

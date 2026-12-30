@@ -1321,7 +1321,8 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
                   ["single_shot", "Single Shot (4×6)", "1 pose"],
                   ["two_up", "2-Up (4×6)", "2 poses"],
                   ["four_up_grid", "4-Up Grid (4×6)", "4 poses"],
-                  ["double_strip", "Double Strip (2×6×2)", "4 poses · cut"],
+                  ["double_strip_3", "Double Strip 3-Pose", "2×6×2 · 3 poses"],
+                  ["double_strip", "Double Strip 4-Pose", "2×6×2 · 4 poses"],
                 ] as const
               ).map(([kind, title, sub]) => {
                 const selected = boothLayout === kind;
@@ -1399,7 +1400,8 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
               </div>
             </div>
 
-            {boothLayout === "double_strip" && (
+            {(boothLayout === "double_strip" ||
+              boothLayout === "double_strip_3") && (
               <label className="flex items-center gap-1.5 text-[10px] text-[#cfcfcf] cursor-pointer">
                 <input
                   type="checkbox"
@@ -1440,6 +1442,8 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
                     ? "1 Pose"
                     : boothLayout === "two_up"
                     ? "2 Poses"
+                    : boothLayout === "double_strip_3"
+                    ? "3 Poses"
                     : "4 Poses"}
                   )
                 </span>

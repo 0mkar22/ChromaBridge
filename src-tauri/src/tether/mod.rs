@@ -10,9 +10,9 @@ pub mod vendor_sony;
 pub mod wpd_ptp;
 
 use crate::camera_watcher::{
-    grade_composite_and_save_photo, CameraPhotoDetectedEvent, CameraPhotoLoadedEvent,
-    CameraPhotoPrintedEvent, CameraPhotoSavedEvent, LiveCaptureDynamicSettings,
-    LiveProcessingBehavior,
+    grade_composite_and_save_photo_with_qr_override, CameraPhotoDetectedEvent,
+    CameraPhotoLoadedEvent, CameraPhotoPrintedEvent, CameraPhotoSavedEvent,
+    LiveCaptureDynamicSettings, LiveProcessingBehavior,
 };
 use crate::color_engine::adaptive::build_adaptive_proposals;
 use crate::color_engine::analyzer::analyze_image;
@@ -365,7 +365,9 @@ fn spawn_intake_grade_processor(
                     _ => None,
                 };
 
-                match grade_composite_and_save_photo(
+                let prepared_delivery = app_state.delivery.prepare_for_shot();
+
+                match grade_composite_and_save_photo_with_qr_override(
                     &path,
                     &job.output_dir,
                     shot_idx,
@@ -374,14 +376,25 @@ fn spawn_intake_grade_processor(
                     custom_lut_arc.as_deref(),
                     &overlay_cache,
                     Some(full_f32),
+                    prepared_delivery.qr_url_override.as_deref(),
                 ) {
                     Ok((saved_path, clean_path, resolved_qr_url)) => {
                         let saved_str = saved_path.to_string_lossy().to_string();
+                        let src_key = path.to_string_lossy().to_string();
+                        app_state.delivery.finalize_saved_shot(
+                            &prepared_delivery,
+                            &src_key,
+                            &saved_path,
+                            &file_name,
+                            shot_idx,
+                            resolved_qr_url.as_deref(),
+                            dyn_cfg.overlay.logo_path.as_deref(),
+                        );
                         let _ = app.emit(
                             "camera-photo-saved",
                             CameraPhotoSavedEvent {
                                 shot_index: shot_idx,
-                                source_path: path.to_string_lossy().to_string(),
+                                source_path: src_key,
                                 saved_path: saved_str.clone(),
                                 clean_path: clean_path.map(|p| p.to_string_lossy().to_string()),
                                 resolved_qr_url,

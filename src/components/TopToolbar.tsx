@@ -8,13 +8,16 @@ import {
   HelpCircle,
   ImagePlus,
   Layers,
+  MonitorPlay,
   Plus,
   Printer,
   Settings,
+  Share2,
   Trash2,
 } from "lucide-react";
 import type {
   EventSession,
+  GDriveUploadCounts,
   PrintQueueCounts,
   WorkspaceTab,
 } from "../types/chroma";
@@ -35,6 +38,13 @@ interface TopToolbarProps {
   printQueueOpen: boolean;
   printQueueCounts: PrintQueueCounts;
   onTogglePrintQueue: () => void;
+  guestDeliveryOpen: boolean;
+  wifiRunning: boolean;
+  gdriveConnected: boolean;
+  gdriveCounts: GDriveUploadCounts;
+  onToggleGuestDelivery: () => void;
+  liveWallOpen: boolean;
+  onToggleLiveWall: () => void;
   onOpenShortcuts: () => void;
   onOpenSettings: () => void;
 }
@@ -62,6 +72,13 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   printQueueOpen,
   printQueueCounts,
   onTogglePrintQueue,
+  guestDeliveryOpen,
+  wifiRunning,
+  gdriveConnected,
+  gdriveCounts,
+  onToggleGuestDelivery,
+  liveWallOpen,
+  onToggleLiveWall,
   onOpenShortcuts,
   onOpenSettings,
 }) => {
@@ -293,8 +310,59 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         })}
       </nav>
 
-      {/* Right: Quick Print, Production Print Queue Drawer & Workstation Preferences */}
+      {/* Right: Live Wall, Guest Delivery, Quick Print, Print Queue & Preferences */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={onToggleLiveWall}
+          title="Launch or close borderless second-window Guest Live Wall for TV / Projector (F11 Fullscreen)"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-[11.5px] font-medium transition-colors cursor-pointer ${
+            liveWallOpen
+              ? "bg-[#3c265e]/55 border-[#7c53bd] text-[#ebd9ff]"
+              : "bg-[#2b2b2b] hover:bg-[#383838] border-[#3d3d3d] text-[#ebebeb]"
+          }`}
+        >
+          <MonitorPlay className="w-3.5 h-3.5 text-[#c79eff] shrink-0" />
+          <span className="hidden 2xl:inline">
+            {liveWallOpen ? "Live Wall On" : "Launch Live Wall"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleGuestDelivery}
+          title="Guest Delivery — Google Drive Auto-Upload, Offline Wi-Fi Gallery & Live Wall Settings"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-[11.5px] font-medium transition-colors cursor-pointer ${
+            guestDeliveryOpen
+              ? "bg-[#2680eb]/25 border-[#3f91f5] text-white"
+              : gdriveCounts.failed > 0
+              ? "bg-[#3d1f23] hover:bg-[#4c272c] border-[#823840] text-[#ffb8bc]"
+              : "bg-[#2b2b2b] hover:bg-[#383838] border-[#3d3d3d] text-[#ebebeb]"
+          }`}
+        >
+          <Share2 className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
+          <span className="hidden xl:inline">Delivery</span>
+          {(wifiRunning || gdriveConnected) && gdriveCounts.failed === 0 && (
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                gdriveCounts.uploading > 0
+                  ? "bg-[#75b8ff] animate-pulse"
+                  : "bg-[#2d9d78]"
+              }`}
+            />
+          )}
+          {gdriveCounts.uploading > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-[#2680eb] text-white text-[10px] font-semibold tabular-nums">
+              {gdriveCounts.uploading}
+            </span>
+          )}
+          {gdriveCounts.failed > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full bg-[#d7373f] text-white text-[10px] font-semibold tabular-nums">
+              {gdriveCounts.failed}
+            </span>
+          )}
+        </button>
+
         <button
           type="button"
           disabled={!canPrint}

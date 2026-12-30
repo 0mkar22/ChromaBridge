@@ -535,23 +535,35 @@ impl PreparedOverlayCache {
         shorter_edge: u32,
         file_name: &str,
         shot_index: usize,
+        qr_url_override: Option<&str>,
     ) -> Result<Option<(RgbaImage, String)>, String> {
-        if !self.config.enable_qr || self.config.qr_url_template.trim().is_empty() {
+        if !self.config.enable_qr {
             return Ok(None);
         }
 
-        let resolved_url = interpolate_qr_url(
-            &self.config.qr_url_template,
-            file_name,
-            shot_index,
-            None,
-        );
+        let clean_override = qr_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if clean_override.is_none() && self.config.qr_url_template.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let resolved_url = match clean_override {
+            Some(ov) => ov.to_string(),
+            None => interpolate_qr_url(
+                &self.config.qr_url_template,
+                file_name,
+                shot_index,
+                None,
+            ),
+        };
         let target_card_px = ((shorter_edge as f32)
             * (self.config.qr_size_pct.clamp(6.0, 22.0) / 100.0))
             .round()
             .max(28.0) as u32;
 
-        let is_static = self.config.qr_template_is_static();
+        let is_static = clean_override.is_none() && self.config.qr_template_is_static();
         if is_static {
             if let Ok(guard) = self.static_qr_cache.lock() {
                 if let Some(cached) = guard.get(&target_card_px) {
@@ -602,6 +614,18 @@ pub fn composite_overlays_post_lut(
     file_name: &str,
     shot_index: usize,
 ) -> Result<(RgbaImage, Option<String>), String> {
+    composite_overlays_with_qr_override(graded, cache, file_name, shot_index, None)
+}
+
+/// Same post-LUT compositing order (`Frame -> Logo -> Crisp QR`), with an optional pre-claimed
+/// Guest Delivery URL (`Google Drive` or `Local Wi-Fi`) overriding `qr_url_template` when `enable_qr` is active.
+pub fn composite_overlays_with_qr_override(
+    graded: &RgbF32Image,
+    cache: &PreparedOverlayCache,
+    file_name: &str,
+    shot_index: usize,
+    qr_url_override: Option<&str>,
+) -> Result<(RgbaImage, Option<String>), String> {
     let canvas_w = graded.width;
     let canvas_h = graded.height;
     let shorter = canvas_w.min(canvas_h);
@@ -629,7 +653,9 @@ pub fn composite_overlays_post_lut(
 
     // 3. Crisp Dynamic QR Code Stamp rendered LAST on top so frames never obscure scannable modules
     let mut resolved_qr_url = None;
-    if let Some((qr_card, url)) = cache.get_or_render_qr(shorter, file_name, shot_index)? {
+    if let Some((qr_card, url)) =
+        cache.get_or_render_qr(shorter, file_name, shot_index, qr_url_override)?
+    {
         let (qx, qy) = match cache.config.qr_placement {
             QrPlacementMode::Anchor => compute_anchor_position(
                 canvas_w,

@@ -7,7 +7,9 @@ use crate::color_engine::reference_match::{
 use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::commands::{encode_rgb8_jpeg_data_url, GradeSpec, LoadedImagePayload};
-use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
+use crate::overlay_engine::{
+    composite_overlays_with_qr_override, OverlayConfig, PreparedOverlayCache,
+};
 use crate::print_manager::{
     flatten_rgba8_to_opaque_white_rgb8, save_rgb8_jpeg_with_srgb_icc, PrintJobConfig,
 };
@@ -393,6 +395,33 @@ pub fn grade_composite_and_save_photo(
     overlay_cache: &PreparedOverlayCache,
     decoded_override: Option<RgbF32Image>,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
+    grade_composite_and_save_photo_with_qr_override(
+        src_path,
+        output_dir,
+        shot_index,
+        dyn_cfg,
+        active_ref_stats,
+        active_custom_lut,
+        overlay_cache,
+        decoded_override,
+        None,
+    )
+}
+
+/// Grades, composites overlays (Frame -> Logo -> Crisp QR with optional instant Google Drive / Local Wi-Fi URL override),
+/// and writes final output + optional Clean archive copy.
+#[allow(clippy::too_many_arguments)]
+pub fn grade_composite_and_save_photo_with_qr_override(
+    src_path: &Path,
+    output_dir: &Path,
+    shot_index: usize,
+    dyn_cfg: &LiveCaptureDynamicSettings,
+    active_ref_stats: Option<&ReferenceStats>,
+    active_custom_lut: Option<&crate::color_engine::lut::Lut3D>,
+    overlay_cache: &PreparedOverlayCache,
+    decoded_override: Option<RgbF32Image>,
+    qr_url_override: Option<&str>,
+) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
     let has_exif_rot = decoded_override.is_none()
         && crate::tether::orientation::file_has_non_zero_exif_orientation(src_path);
     let mut img = match decoded_override {
@@ -418,9 +447,12 @@ pub fn grade_composite_and_save_photo(
         LiveExportFormat::Png => "png",
     };
 
+    let clean_qr_ov = qr_url_override.map(str::trim).filter(|s| !s.is_empty());
+    let has_any_overlay = dyn_cfg.overlay.has_any_active_layer()
+        || (dyn_cfg.overlay.enable_qr && clean_qr_ov.is_some());
+
     // Optional clean graded archive copy BEFORE applying Frame/Logo/QR overlays
-    let clean_path = if dyn_cfg.overlay.also_save_clean_copy && dyn_cfg.overlay.has_any_active_layer()
-    {
+    let clean_path = if dyn_cfg.overlay.also_save_clean_copy && has_any_overlay {
         Some(save_rgb_f32_clean_copy(
             &img,
             output_dir,
@@ -433,8 +465,13 @@ pub fn grade_composite_and_save_photo(
     };
 
     // Post-LUT compositing: Frame -> Logo -> Crisp Dynamic QR
-    let (composited_rgba, resolved_qr_url) =
-        composite_overlays_post_lut(&img, overlay_cache, file_name, shot_index)?;
+    let (composited_rgba, resolved_qr_url) = composite_overlays_with_qr_override(
+        &img,
+        overlay_cache,
+        file_name,
+        shot_index,
+        clean_qr_ov,
+    )?;
 
     let out_path = resolve_unique_output_path(output_dir, stem, ext);
     save_rgba8_to_disk(
@@ -725,7 +762,9 @@ pub fn spawn_live_camera_watcher(
                         _ => None,
                     };
 
-                    match grade_composite_and_save_photo(
+                    let prepared_delivery = app_state.delivery.prepare_for_shot();
+
+                    match grade_composite_and_save_photo_with_qr_override(
                         &path,
                         &output_dir_thread,
                         shot_idx,
@@ -734,14 +773,25 @@ pub fn spawn_live_camera_watcher(
                         custom_lut_arc.as_deref(),
                         &active_overlay_cache,
                         Some(full_f32),
+                        prepared_delivery.qr_url_override.as_deref(),
                     ) {
                         Ok((saved_path, clean_path, resolved_qr_url)) => {
                             let saved_str = saved_path.to_string_lossy().to_string();
+                            let src_key = path.to_string_lossy().to_string();
+                            app_state.delivery.finalize_saved_shot(
+                                &prepared_delivery,
+                                &src_key,
+                                &saved_path,
+                                &file_name,
+                                shot_idx,
+                                resolved_qr_url.as_deref(),
+                                dyn_cfg.overlay.logo_path.as_deref(),
+                            );
                             let _ = app.emit(
                                 "camera-photo-saved",
                                 CameraPhotoSavedEvent {
                                     shot_index: shot_idx,
-                                    source_path: path.to_string_lossy().to_string(),
+                                    source_path: src_key,
                                     saved_path: saved_str.clone(),
                                     clean_path: clean_path
                                         .map(|p| p.to_string_lossy().to_string()),

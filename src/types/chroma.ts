@@ -659,6 +659,9 @@ export interface EventSession {
   selectedPrinter: string;
   printCount: number;
   photoCull?: Record<string, PhotoCullState>;
+  driveFolderId?: string | null;
+  driveFolderName?: string | null;
+  driveFolderUrl?: string | null;
   createdAt: string;
 }
 
@@ -754,6 +757,7 @@ export type PhotoBoothLayoutKind =
   | "single_shot"
   | "two_up"
   | "four_up_grid"
+  | "double_strip_3"
   | "double_strip";
 
 export type PhotoBoothCountdownSec = 0 | 3 | 5;
@@ -774,4 +778,124 @@ export interface ComposePhotoBoothResult {
   resolvedQrUrl: string | null;
   queuedPrintJob: PrintQueueJob | null;
   printError: string | null;
+}
+
+// --- Phase 12: Instant Guest Delivery (Google Drive v3, Offline Wi-Fi & Guest Live Wall) ---
+
+export type QrDeliverySource =
+  | "manual_template"
+  | "google_drive"
+  | "local_wifi";
+
+export type GDriveQrLinkMode =
+  | "file_view"
+  | "direct_download"
+  | "event_folder";
+
+export type GDriveUploadStatus =
+  | "uploading"
+  | "uploaded"
+  | "queued_offline"
+  | "failed";
+
+export interface GDriveAppFolderMeta {
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  rootFolderId: string;
+  createdAt: string;
+}
+
+export interface GDriveUploadJob {
+  id: string;
+  photoId: string;
+  sourceKey: string;
+  filePath: string;
+  fileName: string;
+  targetFileId: string | null;
+  driveFolderId: string;
+  status: GDriveUploadStatus;
+  attempts: number;
+  nextRetryUnix: number;
+  webUrl: string | null;
+  errorReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GDriveUploadCounts {
+  uploading: number;
+  uploaded: number;
+  queuedOffline: number;
+  failed: number;
+}
+
+export interface GDriveStatusSnapshot {
+  connected: boolean;
+  email: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  oauthInProgress: boolean;
+  cachedIdCount: number;
+  appFolders: GDriveAppFolderMeta[];
+  jobs: GDriveUploadJob[];
+  counts: GDriveUploadCounts;
+}
+
+export interface LocalWifiServerStatus {
+  running: boolean;
+  bindAddr: string;
+  port: number;
+  detectedLanIp: string;
+  availableLanIps: string[];
+  baseUrl: string;
+  enableGallery: boolean;
+  sharedPhotoCount: number;
+}
+
+export interface LiveWallConfig {
+  eventTitle: string;
+  showLogoBadge: boolean;
+  showQrCard: boolean;
+  idleSlideshowTimeoutSec: number;
+  slideshowIntervalSec: number;
+}
+
+export interface GuestDeliveryConfig {
+  qrSource: QrDeliverySource;
+  gdriveAutoUpload: boolean;
+  gdriveLinkMode: GDriveQrLinkMode;
+  wifiEnabled: boolean;
+  wifiPort: number;
+  wifiHostOverride: string;
+  wifiEnableGallery: boolean;
+  liveWall: LiveWallConfig;
+}
+
+export interface GuestDeliveryStatusPayload {
+  config: GuestDeliveryConfig;
+  gdrive: GDriveStatusSnapshot;
+  wifi: LocalWifiServerStatus;
+  activeEventDriveFolderId: string | null;
+  activeEventDriveFolderName: string | null;
+  activeEventDriveFolderUrl: string | null;
+}
+
+export interface LiveWallShotItem {
+  photoId: string;
+  sourceKey: string;
+  fileName: string;
+  shotIndex: number;
+  imageDataUrl: string;
+  qrDataUrl: string | null;
+  qrUrl: string | null;
+  capturedAtMs: number;
+}
+
+export interface LiveWallSnapshot {
+  config: LiveWallConfig;
+  effectiveEventTitle: string;
+  logoDataUrl: string | null;
+  latestShot: LiveWallShotItem | null;
+  slideshowPool: LiveWallShotItem[];
 }

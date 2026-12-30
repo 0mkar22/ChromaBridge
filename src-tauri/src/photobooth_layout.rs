@@ -1,7 +1,7 @@
 use crate::color_engine::RgbF32Image;
 use crate::overlay_engine::{
-    composite_overlays_post_lut, interpolate_qr_url, render_crisp_qr_card, OverlayConfig,
-    PreparedOverlayCache, QrPlacementMode,
+    composite_overlays_post_lut, composite_overlays_with_qr_override, interpolate_qr_url,
+    render_crisp_qr_card, OverlayConfig, PreparedOverlayCache, QrPlacementMode,
 };
 use image::imageops::{self, FilterType};
 use image::{Rgb, RgbImage, RgbaImage};
@@ -18,6 +18,8 @@ pub enum PhotoBoothLayoutKind {
     SingleShot,
     TwoUp,
     FourUpGrid,
+    #[serde(rename = "double_strip_3", alias = "double_strip3")]
+    DoubleStrip3,
     DoubleStrip,
 }
 
@@ -28,8 +30,13 @@ impl PhotoBoothLayoutKind {
             Self::SingleShot => 1,
             Self::TwoUp => 2,
             Self::FourUpGrid => 4,
+            Self::DoubleStrip3 => 3,
             Self::DoubleStrip => 4,
         }
+    }
+
+    pub fn is_double_strip(self) -> bool {
+        matches!(self, Self::DoubleStrip3 | Self::DoubleStrip)
     }
 
     pub fn display_label(self) -> &'static str {
@@ -37,7 +44,8 @@ impl PhotoBoothLayoutKind {
             Self::SingleShot => "Single Shot (4x6)",
             Self::TwoUp => "2-Up (4x6)",
             Self::FourUpGrid => "4-Up Grid (4x6)",
-            Self::DoubleStrip => "Double Strip (2x6 x 2)",
+            Self::DoubleStrip3 => "Double Strip 3-Pose (2x6 x 2)",
+            Self::DoubleStrip => "Double Strip 4-Pose (2x6 x 2)",
         }
     }
 }
@@ -147,6 +155,36 @@ pub fn compute_booth_slot_placements_300dpi(
                     height: slot_h,
                 },
             ]
+        }
+        PhotoBoothLayoutKind::DoubleStrip3 => {
+            // Two identical 3-pose 2x6 (600 x 1800) strips side-by-side on a 4x6 (1200 x 1800) sheet:
+            // Within each 600px strip: 36px side padding -> 528px slot width (left x=36, right x=636)
+            // Vertical: 36px top margin, 3 slots of 494px height, 2 gaps of 30px, 222px bottom footer:
+            // 36 + 3*494 + 2*30 + 222 = 1800
+            let inner_x = 36u32;
+            let top_y = 36u32;
+            let v_gap = 30u32;
+            let slot_w = 528u32;
+            let slot_h = 494u32;
+            let mut placements = Vec::with_capacity(6);
+            for pose_idx in 0..3usize {
+                let y = top_y + (pose_idx as u32) * (slot_h + v_gap);
+                placements.push(BoothSlotPlacement {
+                    pose_index: pose_idx,
+                    x: inner_x,
+                    y,
+                    width: slot_w,
+                    height: slot_h,
+                });
+                placements.push(BoothSlotPlacement {
+                    pose_index: pose_idx,
+                    x: BOOTH_STRIP_HALF_WIDTH_300DPI + inner_x,
+                    y,
+                    width: slot_w,
+                    height: slot_h,
+                });
+            }
+            placements
         }
         PhotoBoothLayoutKind::DoubleStrip => {
             // Two identical 2x6 (600 x 1800) strips side-by-side on a 4x6 (1200 x 1800) sheet:
@@ -259,6 +297,24 @@ pub fn assemble_photobooth_sheet_300dpi(
     output_filename: &str,
     shot_index: usize,
 ) -> Result<(RgbaImage, Option<String>), String> {
+    assemble_photobooth_sheet_300dpi_with_qr_override(
+        graded_poses,
+        options,
+        overlay_cfg,
+        output_filename,
+        shot_index,
+        None,
+    )
+}
+
+pub fn assemble_photobooth_sheet_300dpi_with_qr_override(
+    graded_poses: &[RgbF32Image],
+    options: &PhotoBoothSheetOptions,
+    overlay_cfg: Option<&OverlayConfig>,
+    output_filename: &str,
+    shot_index: usize,
+    qr_url_override: Option<&str>,
+) -> Result<(RgbaImage, Option<String>), String> {
     let required = options.layout.required_pose_count();
     if graded_poses.is_empty() {
         return Err("At least one captured pose is required to assemble a photo booth sheet.".to_string());
@@ -272,7 +328,6 @@ pub fn assemble_photobooth_sheet_300dpi(
     );
 
     let placements = compute_booth_slot_placements_300dpi(options.layout);
-    // Cache resized pose tiles by `(pose_index, width, height)` so DoubleStrip resizes each pose once
     let mut resized_cache: Vec<Option<RgbImage>> = vec![None; required];
 
     for slot in &placements {
@@ -296,22 +351,26 @@ pub fn assemble_photobooth_sheet_300dpi(
         imageops::replace(&mut sheet_rgb, &tile, slot.x as i64, slot.y as i64);
     }
 
-    if options.layout == PhotoBoothLayoutKind::DoubleStrip && options.draw_center_cut_marks {
+    if options.layout.is_double_strip() && options.draw_center_cut_marks {
         draw_subtle_double_strip_cut_ticks(&mut sheet_rgb, bg);
     }
 
-    let Some(ov) = overlay_cfg.filter(|c| c.has_any_active_layer()) else {
+    let clean_qr_override = qr_url_override.map(str::trim).filter(|s| !s.is_empty());
+    let Some(ov) = overlay_cfg.filter(|c| {
+        c.has_any_active_layer() || (c.enable_qr && clean_qr_override.is_some())
+    }) else {
         let rgba = image::DynamicImage::ImageRgb8(sheet_rgb).to_rgba8();
         return Ok((rgba, None));
     };
 
     let sheet_f32 = RgbF32Image::from_dynamic_image(&image::DynamicImage::ImageRgb8(sheet_rgb));
 
-    // Special handling for DoubleStrip + Anchor QR: composite Frame & Logo full-sheet, then stamp
-    // symmetric crisp QR badges in both left [0..600] and right [600..1200] strip footers!
-    if options.layout == PhotoBoothLayoutKind::DoubleStrip
-        && ov.enable_qr
-        && !ov.qr_url_template.trim().is_empty()
+    // Special handling for DoubleStrip (3-pose & 4-pose) + Anchor QR: composite Frame & Logo full-sheet,
+    // then stamp symmetric crisp QR badges in both left [0..600] and right [600..1200] strip footers!
+    let has_effective_qr =
+        ov.enable_qr && (clean_qr_override.is_some() || !ov.qr_url_template.trim().is_empty());
+    if options.layout.is_double_strip()
+        && has_effective_qr
         && ov.qr_placement == QrPlacementMode::Anchor
     {
         let mut frame_logo_only = ov.clone();
@@ -326,8 +385,10 @@ pub fn assemble_photobooth_sheet_300dpi(
             image::DynamicImage::ImageRgb8(sheet_f32.to_rgb8_image()).to_rgba8()
         };
 
-        let resolved_url =
-            interpolate_qr_url(&ov.qr_url_template, output_filename, shot_index, None);
+        let resolved_url = match clean_qr_override {
+            Some(ov_url) => ov_url.to_string(),
+            None => interpolate_qr_url(&ov.qr_url_template, output_filename, shot_index, None),
+        };
         let qr_px = ((BOOTH_STRIP_HALF_WIDTH_300DPI as f32)
             * (ov.qr_size_pct.clamp(12.0, 26.0) / 100.0))
             .round()
@@ -342,8 +403,11 @@ pub fn assemble_photobooth_sheet_300dpi(
             ov.qr_ec_level,
         )?;
 
-        // Center vertically inside the 180px strip footer `[1620..1800]` and horizontally at `x=300` & `x=900`
-        let footer_top = 1620u32;
+        let footer_top = placements
+            .iter()
+            .map(|s| s.y + s.height)
+            .max()
+            .unwrap_or(1620);
         let footer_h = BOOTH_SHEET_HEIGHT_300DPI.saturating_sub(footer_top);
         let qr_y = footer_top + footer_h.saturating_sub(qr_card.height()) / 2;
         let left_qr_x = (BOOTH_STRIP_HALF_WIDTH_300DPI.saturating_sub(qr_card.width())) / 2;
@@ -355,7 +419,13 @@ pub fn assemble_photobooth_sheet_300dpi(
     }
 
     let cache = PreparedOverlayCache::prepare(ov.clone())?;
-    composite_overlays_post_lut(&sheet_f32, &cache, output_filename, shot_index)
+    composite_overlays_with_qr_override(
+        &sheet_f32,
+        &cache,
+        output_filename,
+        shot_index,
+        clean_qr_override,
+    )
 }
 
 #[cfg(test)]
@@ -416,6 +486,34 @@ mod tests {
             for j in (i + 1)..slots.len() {
                 assert!(!rects_overlap(&slots[i], &slots[j]));
             }
+        }
+    }
+
+    #[test]
+    fn double_strip_3_pose_2x6_center_cut_symmetry_at_300dpi() {
+        let parsed: PhotoBoothLayoutKind =
+            serde_json::from_str("\"double_strip_3\"").expect("deserialize double_strip_3");
+        assert_eq!(parsed, PhotoBoothLayoutKind::DoubleStrip3);
+        assert_eq!(
+            serde_json::to_string(&PhotoBoothLayoutKind::DoubleStrip3).unwrap(),
+            "\"double_strip_3\""
+        );
+        assert_eq!(PhotoBoothLayoutKind::DoubleStrip3.required_pose_count(), 3);
+        let slots = compute_booth_slot_placements_300dpi(PhotoBoothLayoutKind::DoubleStrip3);
+        assert_eq!(slots.len(), 6);
+
+        for pose in 0..3 {
+            let left = &slots[pose * 2];
+            let right = &slots[pose * 2 + 1];
+            assert_eq!(left.pose_index, pose);
+            assert_eq!(right.pose_index, pose);
+            assert_eq!(right.x, left.x + BOOTH_STRIP_HALF_WIDTH_300DPI);
+            assert_eq!(right.y, left.y);
+            assert_eq!((left.width, left.height), (528, 494));
+            assert!(left.x + left.width <= BOOTH_STRIP_HALF_WIDTH_300DPI);
+            assert!(right.x >= BOOTH_STRIP_HALF_WIDTH_300DPI);
+            assert!(right.x + right.width <= BOOTH_SHEET_WIDTH_300DPI);
+            assert!(right.y + right.height <= BOOTH_SHEET_HEIGHT_300DPI);
         }
     }
 

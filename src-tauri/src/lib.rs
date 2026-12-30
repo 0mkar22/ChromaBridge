@@ -3,6 +3,7 @@ pub mod camera_devices;
 pub mod camera_watcher;
 pub mod color_engine;
 pub mod commands;
+pub mod delivery;
 pub mod overlay_engine;
 pub mod photobooth_layout;
 pub mod preset_manager;
@@ -51,19 +52,34 @@ pub fn run() {
                     let _ = handle_for_done.emit("print-job-completed", done_evt);
                 }),
             );
+
+            let handle_for_gdrive = app.handle().clone();
+            state.delivery.gdrive.set_observer(Arc::new(move |gd_snap| {
+                let _ = handle_for_gdrive.emit("gdrive-status-updated", gd_snap);
+            }));
+
+            let handle_for_wall = app.handle().clone();
+            state.delivery.set_live_wall_observer(Arc::new(move |shot| {
+                let _ = handle_for_wall.emit("live-wall-update", shot);
+            }));
+
             app.manage(state);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                let prev = window
-                    .state::<AppState>()
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let app_state = window.state::<AppState>();
+                app_state.delivery.wifi.stop();
+                let prev = app_state
                     .tether_session
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take());
                 if let Some(handle) = prev {
                     handle.shutdown_blocking();
+                }
+                if let Some(wall_win) = window.app_handle().get_webview_window("live-wall") {
+                    let _ = wall_win.close();
                 }
             }
         })
@@ -118,6 +134,20 @@ pub fn run() {
             commands::set_printer_tray_capacity,
             commands::refill_printer_tray,
             commands::compose_photobooth_sheet,
+            commands::get_guest_delivery_status,
+            commands::update_guest_delivery_config,
+            commands::start_gdrive_oauth,
+            commands::cancel_gdrive_oauth,
+            commands::disconnect_gdrive,
+            commands::ensure_event_gdrive_folder,
+            commands::select_event_gdrive_folder,
+            commands::replenish_gdrive_id_pool,
+            commands::retry_gdrive_upload,
+            commands::retry_all_gdrive_uploads,
+            commands::open_live_wall_window,
+            commands::close_live_wall_window,
+            commands::is_live_wall_window_open,
+            commands::get_live_wall_snapshot,
             commands::analyze_live_frame,
             commands::detect_frame_auto_rotation,
             commands::list_usb_cameras,

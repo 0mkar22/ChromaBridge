@@ -5,6 +5,7 @@ use crate::color_engine::live_smoother::LiveLightingSmoother;
 use crate::color_engine::lut::Lut3D;
 use crate::color_engine::reference_match::ReferenceStats;
 use crate::color_engine::RgbF32Image;
+use crate::delivery::DeliveryCoordinator;
 use crate::print_queue::{PrintQueueManager, PrinterPoolConfig};
 use crate::tether::TetherSessionHandle;
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,7 @@ pub struct AppState {
     pub tether_session: Mutex<Option<TetherSessionHandle>>,
     pub last_print_file: Mutex<Option<PathBuf>>,
     pub print_queue: Arc<PrintQueueManager>,
+    pub delivery: Arc<DeliveryCoordinator>,
     pub settings: Arc<Mutex<AppSettings>>,
 }
 
@@ -133,12 +135,22 @@ impl AppState {
     ) -> Self {
         let settings = Arc::new(Mutex::new(initial_settings));
         let settings_for_queue = Arc::clone(&settings);
+        let settings_for_delivery = Arc::clone(&settings);
         let print_queue = PrintQueueManager::new(
-            app_data_dir,
+            app_data_dir.clone(),
             spool_queue_dir,
             initial_pool,
             Arc::new(move || {
                 settings_for_queue
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.last_event_session_id.clone())
+            }),
+        );
+        let delivery = DeliveryCoordinator::new(
+            app_data_dir,
+            Arc::new(move || {
+                settings_for_delivery
                     .lock()
                     .ok()
                     .and_then(|s| s.last_event_session_id.clone())
@@ -155,6 +167,7 @@ impl AppState {
             tether_session: Mutex::new(None),
             last_print_file: Mutex::new(None),
             print_queue,
+            delivery,
             settings,
         }
     }

@@ -4,7 +4,7 @@ use crate::batch_processor::{
 };
 use crate::camera_devices::{list_os_usb_cameras, UsbCameraDevice};
 use crate::camera_watcher::{
-    detect_dcim_folders as scan_dcim_folders, grade_composite_and_save_photo,
+    detect_dcim_folders as scan_dcim_folders, grade_composite_and_save_photo_with_qr_override,
     grade_single_photo_f32, resolve_unique_output_path, save_rgba8_to_disk,
     spawn_live_camera_watcher, LiveCaptureDynamicSettings, LiveCaptureStartRequest,
     LiveCaptureStatus, LiveExportFormat,
@@ -25,14 +25,17 @@ use crate::color_engine::reference_match::{
 use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
 use crate::color_engine::skin_smooth::apply_skin_smoothing_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
+use crate::delivery::google_drive::GDriveStatusSnapshot;
+use crate::delivery::{GuestDeliveryConfig, GuestDeliveryStatusPayload, LiveWallSnapshot};
 use crate::overlay_engine::{
-    composite_overlays_post_lut, delete_event_overlay_preset, encode_rgba_png_data_url,
+    composite_overlays_with_qr_override, delete_event_overlay_preset, encode_rgba_png_data_url,
     inspect_overlay_png_preview, interpolate_qr_url, list_event_overlay_presets,
     load_event_overlay_preset, render_crisp_qr_card, save_event_overlay_preset,
     OverlayAssetPreview, OverlayConfig, OverlayPresetMeta, PreparedOverlayCache, QrPreviewPayload,
 };
 use crate::photobooth_layout::{
-    assemble_photobooth_sheet_300dpi, PhotoBoothLayoutKind, PhotoBoothSheetOptions,
+    assemble_photobooth_sheet_300dpi, assemble_photobooth_sheet_300dpi_with_qr_override,
+    PhotoBoothLayoutKind, PhotoBoothSheetOptions,
 };
 use crate::preset_manager::{
     delete_custom_lut_in_dir, delete_custom_preset_in_dir, import_custom_lut_in_dir,
@@ -53,7 +56,8 @@ use crate::print_manager::{
 use crate::print_queue::{PrintQueueJob, PrintQueueSnapshot, PrinterPoolConfig};
 use crate::session_manager::{
     create_session_in_dir, delete_session_in_dir, list_sessions_in_dir, load_session_in_dir,
-    update_session_in_dir, CreateEventSessionRequest, EventGradePreset, EventSession,
+    set_session_drive_folder_in_dir, update_session_in_dir, CreateEventSessionRequest,
+    EventGradePreset, EventSession,
 };
 use crate::state::{
     saved_looks_dir, temp_print_dir, AppSettings, AppState, CachedReference, CachedTargetImage,
@@ -829,6 +833,7 @@ pub async fn export_standalone_graded_image(
     };
 
     let out = PathBuf::from(dest_path.trim());
+    let delivery = Arc::clone(&state.delivery);
     tauri::async_runtime::spawn_blocking(move || {
         let mut img = if let Some(sp) = source_path
             .as_ref()
@@ -853,7 +858,14 @@ pub async fn export_standalone_graded_image(
             .unwrap_or("jpg")
             .to_ascii_lowercase();
 
-        if let Some(ov_cfg) = overlay.filter(|c| c.has_any_active_layer()) {
+        let prepared_delivery = delivery.prepare_for_shot();
+        let logo_for_wall = overlay.as_ref().and_then(|c| c.logo_path.clone());
+        let src_key = source_path.as_deref().unwrap_or(&label_name).to_string();
+
+        if let Some(ov_cfg) = overlay.filter(|c| {
+            c.has_any_active_layer()
+                || (c.enable_qr && prepared_delivery.qr_url_override.is_some())
+        }) {
             if ov_cfg.also_save_clean_copy {
                 if let Some(parent) = out.parent() {
                     let stem = out
@@ -872,7 +884,13 @@ pub async fn export_standalone_graded_image(
             }
 
             let cache = PreparedOverlayCache::prepare(ov_cfg)?;
-            let (rgba, _) = composite_overlays_post_lut(&img, &cache, &label_name, 1)?;
+            let (rgba, qr_u) = composite_overlays_with_qr_override(
+                &img,
+                &cache,
+                &label_name,
+                1,
+                prepared_delivery.qr_url_override.as_deref(),
+            )?;
             match ext.as_str() {
                 "png" => rgba
                     .save_with_format(&out, image::ImageFormat::Png)
@@ -882,6 +900,15 @@ pub async fn export_standalone_graded_image(
                     save_rgb8_jpeg_with_srgb_icc(&rgb8, &out, 95)?;
                 }
             }
+            delivery.finalize_saved_shot(
+                &prepared_delivery,
+                &src_key,
+                &out,
+                &label_name,
+                1,
+                qr_u.as_deref(),
+                logo_for_wall.as_deref(),
+            );
             return Ok(out.to_string_lossy().to_string());
         }
 
@@ -1083,22 +1110,42 @@ pub async fn save_live_photo(
     };
 
     let print_queue = Arc::clone(&state.print_queue);
+    let delivery = Arc::clone(&state.delivery);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let src = PathBuf::from(request.source_path.trim());
+        let src_key = request.source_path.trim().to_string();
+        let src = PathBuf::from(&src_key);
         let out_dir = PathBuf::from(request.output_dir.trim());
         let cache = PreparedOverlayCache::prepare(request.settings.overlay.clone())?;
+        let prepared_delivery = delivery.prepare_for_shot();
 
-        let (saved_path, clean_path, resolved_qr_url) = grade_composite_and_save_photo(
-            &src,
-            &out_dir,
+        let (saved_path, clean_path, resolved_qr_url) =
+            grade_composite_and_save_photo_with_qr_override(
+                &src,
+                &out_dir,
+                request.shot_index,
+                &request.settings,
+                ref_stats.as_deref(),
+                custom_lut.as_deref(),
+                &cache,
+                None,
+                prepared_delivery.qr_url_override.as_deref(),
+            )?;
+
+        let file_name = saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("live_photo.jpg")
+            .to_string();
+        delivery.finalize_saved_shot(
+            &prepared_delivery,
+            &src_key,
+            &saved_path,
+            &file_name,
             request.shot_index,
-            &request.settings,
-            ref_stats.as_deref(),
-            custom_lut.as_deref(),
-            &cache,
-            None,
-        )?;
+            resolved_qr_url.as_deref(),
+            request.settings.overlay.logo_path.as_deref(),
+        );
 
         let mut printed = false;
         if request.settings.auto_print && !request.settings.suppress_individual_auto_print {
@@ -1345,6 +1392,7 @@ async fn build_verified_print_ready_file(
     let rotation_deg = request.rotation_deg.unwrap_or(0) % 360;
     let shot_idx = request.shot_index.unwrap_or(1).max(1);
     let out_ready = ready_path.clone();
+    let delivery_for_print = Arc::clone(&state.delivery);
 
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let (mut img, has_exif_rot) = if let Some(sp_str) = resolved_src.as_ref() {
@@ -1435,17 +1483,57 @@ async fn build_verified_print_ready_file(
         let resolved_label = resolved_src
             .as_deref()
             .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
-            .unwrap_or(&label_name);
+            .unwrap_or(&label_name)
+            .to_string();
 
-        let rgb8 = if let Some(ov_cfg) = ov_opt.filter(|c| c.has_any_active_layer()) {
+        let existing_qr = resolved_src
+            .as_deref()
+            .and_then(|k| delivery_for_print.lookup_existing_qr_override(k));
+        let fresh_prepared = if existing_qr.is_none() {
+            Some(delivery_for_print.prepare_for_shot())
+        } else {
+            None
+        };
+        let effective_qr_ov = existing_qr.as_deref().or_else(|| {
+            fresh_prepared
+                .as_ref()
+                .and_then(|p| p.qr_url_override.as_deref())
+        });
+
+        let logo_for_wall = ov_opt.as_ref().and_then(|c| c.logo_path.clone());
+        let mut out_qr_resolved = None;
+        let rgb8 = if let Some(ov_cfg) = ov_opt.filter(|c| {
+            c.has_any_active_layer() || (c.enable_qr && effective_qr_ov.is_some())
+        }) {
             let cache = PreparedOverlayCache::prepare(ov_cfg)?;
-            let (rgba, _) = composite_overlays_post_lut(&img, &cache, resolved_label, shot_idx)?;
+            let (rgba, qr_u) = composite_overlays_with_qr_override(
+                &img,
+                &cache,
+                &resolved_label,
+                shot_idx,
+                effective_qr_ov,
+            )?;
+            out_qr_resolved = qr_u;
             flatten_rgba8_to_opaque_white_rgb8(&rgba)
         } else {
             img.to_rgb8_image()
         };
 
-        save_rgb8_jpeg_with_srgb_icc(&rgb8, &out_ready, 98)
+        save_rgb8_jpeg_with_srgb_icc(&rgb8, &out_ready, 98)?;
+
+        if let Some(prep) = fresh_prepared.as_ref() {
+            let src_key = resolved_src.as_deref().unwrap_or(&resolved_label);
+            delivery_for_print.finalize_saved_shot(
+                prep,
+                src_key,
+                &out_ready,
+                &resolved_label,
+                shot_idx,
+                out_qr_resolved.as_deref(),
+                logo_for_wall.as_deref(),
+            );
+        }
+        Ok(())
     })
     .await
     .map_err(|e| format!("Print render task join error: {e}"))??;
@@ -2087,6 +2175,8 @@ pub async fn process_camera_snapshot(
     let logical_src_path = spool_dir.join(&clean_label);
 
     let print_queue = Arc::clone(&state.print_queue);
+    let delivery = Arc::clone(&state.delivery);
+    let snap_source_key = source_path_str.clone();
 
     let (saved_path_opt, clean_path, resolved_qr_url, printed, print_error) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
@@ -2097,7 +2187,8 @@ pub async fn process_camera_snapshot(
                 )
             })?;
             let cache = PreparedOverlayCache::prepare(settings.overlay.clone())?;
-            let (rendered_path, clean, qr_url) = grade_composite_and_save_photo(
+            let prepared_delivery = delivery.prepare_for_shot();
+            let (rendered_path, clean, qr_url) = grade_composite_and_save_photo_with_qr_override(
                 &logical_src_path,
                 &target_dir,
                 shot_idx,
@@ -2106,7 +2197,18 @@ pub async fn process_camera_snapshot(
                 custom_lut.as_deref(),
                 &cache,
                 Some(full_f32),
+                prepared_delivery.qr_url_override.as_deref(),
             )?;
+
+            delivery.finalize_saved_shot(
+                &prepared_delivery,
+                &snap_source_key,
+                &rendered_path,
+                &clean_label,
+                shot_idx,
+                qr_url.as_deref(),
+                settings.overlay.logo_path.as_deref(),
+            );
 
             let effective_print_cfg = explicit_print.as_ref().or_else(|| {
                 if settings.auto_print && !settings.suppress_individual_auto_print {
@@ -2132,10 +2234,6 @@ pub async fn process_camera_snapshot(
             }
 
             if !should_persist_output {
-                let _ = std::fs::remove_file(&rendered_path);
-                if let Some(cp) = clean.as_ref() {
-                    let _ = std::fs::remove_file(cp);
-                }
                 return Ok((None, None, qr_url, did_print, p_err));
             }
 
@@ -2647,6 +2745,7 @@ pub async fn compose_photobooth_sheet(
 
     let spool_dir = temp_print_dir()?;
     let print_queue = Arc::clone(&state.print_queue);
+    let delivery = Arc::clone(&state.delivery);
     let shot_idx = request.shot_index.max(1);
     let out_dir_opt = request
         .output_dir
@@ -2658,7 +2757,8 @@ pub async fn compose_photobooth_sheet(
         PhotoBoothLayoutKind::SingleShot => "Single",
         PhotoBoothLayoutKind::TwoUp => "2Up",
         PhotoBoothLayoutKind::FourUpGrid => "4Up",
-        PhotoBoothLayoutKind::DoubleStrip => "Strip2x6",
+        PhotoBoothLayoutKind::DoubleStrip3 => "Strip3Pose",
+        PhotoBoothLayoutKind::DoubleStrip => "Strip4Pose",
     };
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
     let ext = match request.settings.export_format {
@@ -2724,12 +2824,14 @@ pub async fn compose_photobooth_sheet(
             .to_string();
 
         // Assemble per-pose graded 1200x1800 sheet + composite PNG Booth Frame, Logo & Crisp QR
-        let (final_rgba, qr_url) = assemble_photobooth_sheet_300dpi(
+        let prepared_delivery = delivery.prepare_for_shot();
+        let (final_rgba, qr_url) = assemble_photobooth_sheet_300dpi_with_qr_override(
             &graded_poses,
             &request.options,
             Some(&request.settings.overlay),
             &out_file_name,
             shot_idx,
+            prepared_delivery.qr_url_override.as_deref(),
         )?;
         save_rgba8_to_disk(
             &final_rgba,
@@ -2737,6 +2839,17 @@ pub async fn compose_photobooth_sheet(
             request.settings.export_format,
             request.settings.jpeg_quality,
         )?;
+
+        let booth_src_key = ungraded_spool.to_string_lossy().to_string();
+        delivery.finalize_saved_shot(
+            &prepared_delivery,
+            &booth_src_key,
+            &dest_path,
+            &out_file_name,
+            shot_idx,
+            qr_url.as_deref(),
+            request.settings.overlay.logo_path.as_deref(),
+        );
 
         let mut queued_job = None;
         let mut p_err = None;
@@ -2772,7 +2885,6 @@ pub async fn compose_photobooth_sheet(
         let persisted = if out_dir_opt.is_some() {
             Some(dest_path)
         } else {
-            let _ = std::fs::remove_file(&dest_path);
             None
         };
 
@@ -2819,4 +2931,200 @@ pub async fn compose_photobooth_sheet(
         queued_print_job,
         print_error,
     })
+}
+
+// --- Feature 9: Instant Guest Delivery (Google Drive v3, Offline Wi-Fi Server & Guest Live Wall) ---
+
+#[tauri::command]
+pub async fn get_guest_delivery_status(
+    state: State<'_, AppState>,
+) -> Result<GuestDeliveryStatusPayload, String> {
+    state.delivery.sync_wifi_context();
+    Ok(state.delivery.status_payload())
+}
+
+#[tauri::command]
+pub async fn update_guest_delivery_config(
+    config: GuestDeliveryConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GuestDeliveryStatusPayload, String> {
+    let status = state.delivery.update_config(config)?;
+    let _ = app.emit(
+        "live-wall-config-updated",
+        state.delivery.live_wall_snapshot(None),
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn start_gdrive_oauth(
+    client_id: String,
+    client_secret: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GDriveStatusSnapshot, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let gdrive = Arc::clone(&state.delivery.gdrive);
+    let app_for_open = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        gdrive.connect_oauth_blocking(&client_id, &client_secret, move |auth_url| {
+            app_for_open
+                .opener()
+                .open_url(auth_url, None::<&str>)
+                .map_err(|e| format!("Failed launching system browser for Google OAuth: {e}"))
+        })
+    })
+    .await
+    .map_err(|e| format!("OAuth task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cancel_gdrive_oauth(state: State<'_, AppState>) -> Result<(), String> {
+    state.delivery.gdrive.cancel_oauth();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn disconnect_gdrive(state: State<'_, AppState>) -> Result<GDriveStatusSnapshot, String> {
+    state.delivery.gdrive.disconnect()
+}
+
+#[tauri::command]
+pub async fn ensure_event_gdrive_folder(
+    session_id: String,
+    event_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EventSession, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let gdrive = Arc::clone(&state.delivery.gdrive);
+    let clean_name = event_name.trim().to_string();
+
+    let folder_meta = tauri::async_runtime::spawn_blocking(move || {
+        gdrive.ensure_public_event_folder_blocking(&clean_name)
+    })
+    .await
+    .map_err(|e| format!("Folder creation task join error: {e}"))??;
+
+    let updated = set_session_drive_folder_in_dir(
+        &app_dir,
+        &session_id,
+        Some(folder_meta.folder_id),
+        Some(folder_meta.folder_name),
+        Some(folder_meta.folder_url),
+    )?
+    .ok_or_else(|| format!("Event session '{}' not found.", session_id.trim()))?;
+
+    state.delivery.gdrive.spawn_background_pool_replenish();
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn select_event_gdrive_folder(
+    session_id: String,
+    folder_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EventSession, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let clean_fid = folder_id.trim();
+    if clean_fid.is_empty() {
+        return set_session_drive_folder_in_dir(&app_dir, &session_id, None, None, None)?
+            .ok_or_else(|| "Event session not found.".to_string());
+    }
+
+    // Enforce `drive.file` compatibility: only allow folders previously created by ChromaBridge
+    let snap = state.delivery.gdrive.snapshot();
+    let app_folder = snap
+        .app_folders
+        .into_iter()
+        .find(|f| f.folder_id == clean_fid)
+        .ok_or_else(|| {
+            "Selected folder was not created by ChromaBridge (incompatible with drive.file scope)."
+                .to_string()
+        })?;
+
+    set_session_drive_folder_in_dir(
+        &app_dir,
+        &session_id,
+        Some(app_folder.folder_id),
+        Some(app_folder.folder_name),
+        Some(app_folder.folder_url),
+    )?
+    .ok_or_else(|| "Event session not found.".to_string())
+}
+
+#[tauri::command]
+pub async fn replenish_gdrive_id_pool(state: State<'_, AppState>) -> Result<usize, String> {
+    let gdrive = Arc::clone(&state.delivery.gdrive);
+    tauri::async_runtime::spawn_blocking(move || gdrive.replenish_id_pool_blocking(100))
+        .await
+        .map_err(|e| format!("ID pool replenish join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn retry_gdrive_upload(
+    job_or_source_key: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.delivery.gdrive.retry_single_upload(&job_or_source_key)
+}
+
+#[tauri::command]
+pub async fn retry_all_gdrive_uploads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.delivery.gdrive.retry_all_pending()
+}
+
+#[tauri::command]
+pub async fn open_live_wall_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(existing) = app.get_webview_window("live-wall") {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(true);
+    }
+
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        "live-wall",
+        tauri::WebviewUrl::App("index.html?view=live-wall".into()),
+    )
+    .title("ChromaBridge — Guest Live Wall")
+    .inner_size(1280.0, 720.0)
+    .min_inner_size(640.0, 360.0)
+    .decorations(false)
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("Failed launching Guest Live Wall window: {e}"))?;
+
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn close_live_wall_window(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("live-wall") {
+        existing
+            .close()
+            .map_err(|e| format!("Failed closing Guest Live Wall window: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn is_live_wall_window_open(app: AppHandle) -> Result<bool, String> {
+    Ok(app.get_webview_window("live-wall").is_some())
+}
+
+#[tauri::command]
+pub async fn get_live_wall_snapshot(
+    logo_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<LiveWallSnapshot, String> {
+    Ok(state.delivery.live_wall_snapshot(logo_path.as_deref()))
 }

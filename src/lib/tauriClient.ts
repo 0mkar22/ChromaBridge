@@ -24,11 +24,16 @@ import type {
   EventSession,
   FineTuneParams,
   FormatFilter,
+  GDriveStatusSnapshot,
   GradeSpec,
+  GuestDeliveryConfig,
+  GuestDeliveryStatusPayload,
   LiveCaptureDynamicSettings,
   LiveCaptureStartRequest,
   LiveCaptureStatus,
   LiveSceneAnalysisPayload,
+  LiveWallShotItem,
+  LiveWallSnapshot,
   LoadedImagePayload,
   OverlayAssetPreview,
   OverlayConfig,
@@ -501,6 +506,79 @@ export const chromaApi = {
     listen<PrintJobCompletedEvent>("print-job-completed", (e) =>
       handler(e.payload)
     ),
+
+  // --- Phase 12: Instant Guest Delivery (Google Drive v3, Offline Wi-Fi & Guest Live Wall) ---
+
+  getGuestDeliveryStatus: () =>
+    invoke<GuestDeliveryStatusPayload>("get_guest_delivery_status"),
+
+  updateGuestDeliveryConfig: (config: GuestDeliveryConfig) =>
+    invoke<GuestDeliveryStatusPayload>("update_guest_delivery_config", {
+      config,
+    }),
+
+  startGDriveOAuth: (clientId: string, clientSecret: string) =>
+    invoke<GDriveStatusSnapshot>("start_gdrive_oauth", {
+      clientId,
+      clientSecret,
+    }),
+
+  cancelGDriveOAuth: () => invoke<void>("cancel_gdrive_oauth"),
+
+  disconnectGDrive: () => invoke<GDriveStatusSnapshot>("disconnect_gdrive"),
+
+  ensureEventGDriveFolder: (sessionId: string, eventName: string) =>
+    invoke<EventSession>("ensure_event_gdrive_folder", {
+      sessionId,
+      eventName,
+    }),
+
+  selectEventGDriveFolder: (sessionId: string, folderId: string) =>
+    invoke<EventSession>("select_event_gdrive_folder", {
+      sessionId,
+      folderId,
+    }),
+
+  replenishGDriveIdPool: () =>
+    invoke<number>("replenish_gdrive_id_pool"),
+
+  retryGDriveUpload: (jobOrSourceKey: string) =>
+    invoke<void>("retry_gdrive_upload", { jobOrSourceKey }),
+
+  retryAllGDriveUploads: () =>
+    invoke<number>("retry_all_gdrive_uploads"),
+
+  openLiveWallWindow: () => invoke<boolean>("open_live_wall_window"),
+
+  closeLiveWallWindow: () => invoke<void>("close_live_wall_window"),
+
+  isLiveWallWindowOpen: () => invoke<boolean>("is_live_wall_window_open"),
+
+  getLiveWallSnapshot: (logoPath?: string | null) =>
+    invoke<LiveWallSnapshot>("get_live_wall_snapshot", {
+      logoPath: logoPath ?? null,
+    }),
+
+  onGDriveStatusUpdated: (
+    handler: (snap: GDriveStatusSnapshot) => void
+  ): Promise<UnlistenFn> =>
+    listen<GDriveStatusSnapshot>("gdrive-status-updated", (e) =>
+      handler(e.payload)
+    ),
+
+  onLiveWallUpdate: (
+    handler: (shot: LiveWallShotItem) => void
+  ): Promise<UnlistenFn> =>
+    listen<LiveWallShotItem>("live-wall-update", (e) => handler(e.payload)),
+
+  onLiveWallConfigUpdated: (
+    handler: (snap: LiveWallSnapshot) => void
+  ): Promise<UnlistenFn> =>
+    listen<LiveWallSnapshot>("live-wall-config-updated", (e) =>
+      handler(e.payload)
+    ),
+
+  openExternalUrl: (url: string) => openPath(url),
 
   // --- Feature 5: Event Session Manager ---
 

@@ -27,6 +27,7 @@ import { FineTunePanel } from "./components/FineTunePanel";
 import { PrintModal } from "./components/PrintModal";
 import { PrintPreviewModal } from "./components/PrintPreviewModal";
 import { PrintQueueDrawer } from "./components/PrintQueueDrawer";
+import { GuestDeliveryDrawer } from "./components/GuestDeliveryDrawer";
 import { PhotoBoothOverlayHud } from "./components/PhotoBoothOverlayHud";
 import { SettingsModal } from "./components/SettingsModal";
 import { EventSessionModal } from "./components/EventSessionModal";
@@ -48,7 +49,9 @@ import {
   type EventGradePreset,
   type EventSession,
   type FineTuneParams,
+  type GDriveUploadJob,
   type GradeSpec,
+  type GuestDeliveryStatusPayload,
   type LiveCaptureDynamicSettings,
   type LiveCaptureStatus,
   type LiveExportFormat,
@@ -143,6 +146,12 @@ function folderBaseName(dirPath: string): string {
   return parts[parts.length - 1] || dirPath;
 }
 
+function statusDriveFallbackUrl(
+  st: GuestDeliveryStatusPayload | null
+): string | null {
+  return st?.activeEventDriveFolderUrl ?? null;
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("edit");
   const [filmstripCollapsed, setFilmstripCollapsed] = useState<boolean>(false);
@@ -195,6 +204,12 @@ export const App: React.FC = () => {
     Array<{ sourcePath: string; thumbDataUrl: string }>
   >([]);
   boothCapturedPosesRef.current = boothCapturedPoses;
+
+  // Phase 12: Guest Delivery (Google Drive v3, Offline Wi-Fi & Live Wall)
+  const [guestDeliveryOpen, setGuestDeliveryOpen] = useState<boolean>(false);
+  const [deliveryStatus, setDeliveryStatus] =
+    useState<GuestDeliveryStatusPayload | null>(null);
+  const [liveWallOpen, setLiveWallOpen] = useState<boolean>(false);
   const activeEventSessionRef = useRef<EventSession | null>(null);
   activeEventSessionRef.current = activeEventSession;
 
@@ -653,6 +668,14 @@ export const App: React.FC = () => {
       .then(setPrintQueueSnapshot)
       .catch(() => {});
     chromaApi
+      .getGuestDeliveryStatus()
+      .then(setDeliveryStatus)
+      .catch(() => {});
+    chromaApi
+      .isLiveWallWindowOpen()
+      .then(setLiveWallOpen)
+      .catch(() => {});
+    chromaApi
       .listCustomCubeLuts()
       .then((luts) => {
         setCustomLuts(luts);
@@ -731,9 +754,30 @@ export const App: React.FC = () => {
     showToast,
   ]);
 
+  const effectivePreviewQrTemplate = useMemo(() => {
+    const qrSrc = deliveryStatus?.config.qrSource ?? "manual_template";
+    if (qrSrc === "google_drive") {
+      return (
+        activeEventSession?.driveFolderUrl ||
+        statusDriveFallbackUrl(deliveryStatus) ||
+        "https://drive.google.com/file/d/chromabridge_instant_qr/view"
+      );
+    }
+    if (qrSrc === "local_wifi") {
+      const base =
+        deliveryStatus?.wifi.baseUrl || "http://192.168.1.100:8787";
+      return `${base}/p/p_preview01`;
+    }
+    return overlayConfig.qrUrlTemplate;
+  }, [
+    deliveryStatus,
+    activeEventSession?.driveFolderUrl,
+    overlayConfig.qrUrlTemplate,
+  ]);
+
   // Generate crisp QR preview in Rust whenever QR settings or active filename/shotIndex change
   useEffect(() => {
-    if (!overlayConfig.enableQr || !overlayConfig.qrUrlTemplate.trim()) {
+    if (!overlayConfig.enableQr || !effectivePreviewQrTemplate.trim()) {
       setOverlayAssets((prev) => ({ ...prev, qrPreview: null }));
       return;
     }
@@ -743,7 +787,7 @@ export const App: React.FC = () => {
       const shotNum = activeLiveShotIndex ?? 1;
       chromaApi
         .generateQrPreview({
-          urlTemplate: overlayConfig.qrUrlTemplate,
+          urlTemplate: effectivePreviewQrTemplate,
           sampleFileName: sampleName,
           shotIndex: shotNum,
           sizePct: overlayConfig.qrSizePct,
@@ -770,7 +814,7 @@ export const App: React.FC = () => {
     };
   }, [
     overlayConfig.enableQr,
-    overlayConfig.qrUrlTemplate,
+    effectivePreviewQrTemplate,
     overlayConfig.qrSizePct,
     overlayConfig.qrFgHex,
     overlayConfig.qrBgHex,
@@ -1061,6 +1105,8 @@ export const App: React.FC = () => {
       ? 1
       : boothLayout === "two_up"
       ? 2
+      : boothLayout === "double_strip_3"
+      ? 3
       : 4;
 
   // Live Capture dynamic settings bundle
@@ -1192,6 +1238,8 @@ export const App: React.FC = () => {
           ? 1
           : boothLayoutRef.current === "two_up"
           ? 2
+          : boothLayoutRef.current === "double_strip_3"
+          ? 3
           : 4;
       const nextPoses = [
         ...boothCapturedPosesRef.current,
@@ -1496,6 +1544,14 @@ export const App: React.FC = () => {
     track(
       chromaApi.onPrintQueueUpdated((snap) => {
         setPrintQueueSnapshot(snap);
+      })
+    );
+
+    track(
+      chromaApi.onGDriveStatusUpdated((gdSnap) => {
+        setDeliveryStatus((prev) =>
+          prev ? { ...prev, gdrive: gdSnap } : prev
+        );
       })
     );
 
@@ -2150,8 +2206,69 @@ export const App: React.FC = () => {
     (overlayConfig.enableFrame &&
       (overlayConfig.landscapeFramePath || overlayConfig.portraitFramePath)) ||
       (overlayConfig.enableLogo && overlayConfig.logoPath) ||
-      (overlayConfig.enableQr && overlayConfig.qrUrlTemplate.trim())
+      (overlayConfig.enableQr && effectivePreviewQrTemplate.trim())
   );
+
+  const gdriveJobsBySource = useMemo(() => {
+    const map: Record<string, GDriveUploadJob> = {};
+    const jobs = deliveryStatus?.gdrive.jobs ?? [];
+    // Iterate reverse so newest job for a given sourceKey wins
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      const j = jobs[i];
+      if (j.sourceKey) map[j.sourceKey] = j;
+      if (j.filePath) map[j.filePath] = j;
+    }
+    return map;
+  }, [deliveryStatus?.gdrive.jobs]);
+
+  const gdriveCounts = deliveryStatus?.gdrive.counts ?? {
+    uploading: 0,
+    uploaded: 0,
+    queuedOffline: 0,
+    failed: 0,
+  };
+  const gdrivePendingCount =
+    gdriveCounts.failed + gdriveCounts.queuedOffline;
+
+  const handleToggleLiveWallWindow = useCallback(async () => {
+    try {
+      const currentlyOpen = await chromaApi.isLiveWallWindowOpen();
+      if (currentlyOpen) {
+        await chromaApi.closeLiveWallWindow();
+        setLiveWallOpen(false);
+        showToast("Closed Guest Live Wall window");
+      } else {
+        await chromaApi.openLiveWallWindow();
+        setLiveWallOpen(true);
+        showToast(
+          "Launched Guest Live Wall — drag to TV/projector & press F11 for fullscreen"
+        );
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  }, [showToast]);
+
+  const handleRetrySingleGDriveUpload = useCallback(
+    async (jobOrSourceKey: string) => {
+      try {
+        await chromaApi.retryGDriveUpload(jobOrSourceKey);
+        showToast("Queued Google Drive upload retry");
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleRetryAllGDriveUploads = useCallback(async () => {
+    try {
+      const count = await chromaApi.retryAllGDriveUploads();
+      showToast(`Retrying ${count} pending Google Drive upload(s)`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  }, [showToast]);
 
   // Silent one-click direct print for an existing Live Cam shot
   const handleDirectPrintLiveShot = useCallback(
@@ -2856,7 +2973,20 @@ export const App: React.FC = () => {
         onOpenPrint={handleOpenToolbarPrint}
         printQueueOpen={printQueueOpen}
         printQueueCounts={printQueueSnapshot.counts}
-        onTogglePrintQueue={() => setPrintQueueOpen((o) => !o)}
+        onTogglePrintQueue={() => {
+          setGuestDeliveryOpen(false);
+          setPrintQueueOpen((o) => !o);
+        }}
+        guestDeliveryOpen={guestDeliveryOpen}
+        wifiRunning={Boolean(deliveryStatus?.wifi.running)}
+        gdriveConnected={Boolean(deliveryStatus?.gdrive.connected)}
+        gdriveCounts={gdriveCounts}
+        onToggleGuestDelivery={() => {
+          setPrintQueueOpen(false);
+          setGuestDeliveryOpen((o) => !o);
+        }}
+        liveWallOpen={liveWallOpen}
+        onToggleLiveWall={() => void handleToggleLiveWallWindow()}
         onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenSettings={() => setShowSettings(true)}
       />
@@ -3045,6 +3175,14 @@ export const App: React.FC = () => {
               onSelectLiveShot={handleSelectLiveShot}
               onSaveLiveShot={handleSaveLivePendingShot}
               onQuickPrintLiveShot={handleQuickPrintLiveShot}
+              gdriveJobsBySource={gdriveJobsBySource}
+              gdrivePendingCount={gdrivePendingCount}
+              onRetryGDriveUpload={(key) =>
+                void handleRetrySingleGDriveUpload(key)
+              }
+              onRetryAllGDriveUploads={() =>
+                void handleRetryAllGDriveUploads()
+              }
               onReturnToLiveView={
                 (tetherSession.connected || Boolean(activeFeedSelection)) &&
                 inspectingStillWhileLive
@@ -3431,6 +3569,29 @@ export const App: React.FC = () => {
       {showShortcutsModal && (
         <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
       )}
+
+      <GuestDeliveryDrawer
+        open={guestDeliveryOpen}
+        status={deliveryStatus}
+        activeSession={activeEventSession}
+        liveWallOpen={liveWallOpen}
+        onStatusChange={setDeliveryStatus}
+        onSessionUpdated={(updatedSess) => {
+          activeEventSessionRef.current = updatedSess;
+          setActiveEventSession(updatedSess);
+          setEventSessions((prev) =>
+            prev.map((s) => (s.id === updatedSess.id ? updatedSess : s))
+          );
+        }}
+        onEnableOverlayQr={() =>
+          setOverlayConfig((prev) =>
+            prev.enableQr ? prev : { ...prev, enableQr: true }
+          )
+        }
+        onToggleLiveWall={() => void handleToggleLiveWallWindow()}
+        onClose={() => setGuestDeliveryOpen(false)}
+        onStatusToast={showToast}
+      />
 
       <PrintQueueDrawer
         open={printQueueOpen}

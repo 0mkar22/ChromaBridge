@@ -22,7 +22,8 @@ const LAYOUT_SHORT_NAMES: Record<PhotoBoothLayoutKind, string> = {
   single_shot: "Single Shot 4×6",
   two_up: "2-Up 4×6",
   four_up_grid: "4-Up Grid 4×6",
-  double_strip: "Double Strip 2×6 × 2",
+  double_strip_3: "Double Strip 2×6 × 2 (3 Poses)",
+  double_strip: "Double Strip 2×6 × 2 (4 Poses)",
 };
 
 export const PhotoBoothOverlayHud: React.FC<PhotoBoothOverlayHudProps> = ({

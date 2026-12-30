@@ -71,6 +71,12 @@ pub struct EventSession {
     pub print_count: u32,
     #[serde(default)]
     pub photo_cull: BTreeMap<String, PhotoCullState>,
+    #[serde(default)]
+    pub drive_folder_id: Option<String>,
+    #[serde(default)]
+    pub drive_folder_name: Option<String>,
+    #[serde(default)]
+    pub drive_folder_url: Option<String>,
     pub created_at: String,
 }
 
@@ -170,6 +176,9 @@ pub fn create_session_in_dir(
         selected_printer: req.selected_printer.trim().to_string(),
         print_count: 0,
         photo_cull: BTreeMap::new(),
+        drive_folder_id: None,
+        drive_folder_name: None,
+        drive_folder_url: None,
         created_at: now.to_rfc3339(),
     };
 
@@ -206,6 +215,18 @@ pub fn update_session_in_dir(
         .filter(|s| !s.is_empty());
     updated.qr_url_template = updated.qr_url_template.trim().to_string();
     updated.selected_printer = updated.selected_printer.trim().to_string();
+    updated.drive_folder_id = updated
+        .drive_folder_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    updated.drive_folder_name = updated
+        .drive_folder_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    updated.drive_folder_url = updated
+        .drive_folder_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut sessions = read_all_sessions(app_data_dir)?;
     let slot = sessions
@@ -246,6 +267,36 @@ pub fn increment_session_print_count_in_dir(
         return Ok(None);
     };
     slot.print_count = slot.print_count.saturating_add(delta);
+    let updated = slot.clone();
+    write_all_sessions_atomic(app_data_dir, &sessions)?;
+    Ok(Some(updated))
+}
+
+/// Links or clears an app-managed Google Drive folder on `session_id` inside `event_sessions.json`.
+pub fn set_session_drive_folder_in_dir(
+    app_data_dir: &Path,
+    session_id: &str,
+    folder_id: Option<String>,
+    folder_name: Option<String>,
+    folder_url: Option<String>,
+) -> Result<Option<EventSession>, String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut sessions = read_all_sessions(app_data_dir)?;
+    let Some(slot) = sessions.iter_mut().find(|s| s.id == trimmed) else {
+        return Ok(None);
+    };
+    slot.drive_folder_id = folder_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    slot.drive_folder_name = folder_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    slot.drive_folder_url = folder_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let updated = slot.clone();
     write_all_sessions_atomic(app_data_dir, &sessions)?;
     Ok(Some(updated))
