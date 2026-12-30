@@ -25,6 +25,8 @@ import { chromaApi } from "../lib/tauriClient";
 import type {
   AdaptiveStyle,
   CameraResolutionPreset,
+  CustomLutMeta,
+  CustomPreset,
   LiveCaptureStatus,
   LiveExportFormat,
   LiveFeedSelectionConfig,
@@ -103,13 +105,20 @@ interface LiveCaptureTabProps {
   outputDir: string;
   onChangeWatchDir: (dir: string) => void;
   onChangeOutputDir: (dir: string) => void;
-  liveGradeMode: "adaptive" | "reference";
-  onChangeLiveGradeMode: (m: "adaptive" | "reference") => void;
+  liveGradeMode: "adaptive" | "reference" | "custom_lut";
+  onChangeLiveGradeMode: (m: "adaptive" | "reference" | "custom_lut") => void;
   adaptiveStyle: AdaptiveStyle;
   onChangeAdaptiveStyle: (s: AdaptiveStyle) => void;
   activeReference: ReferenceAnalysisPayload | null;
   savedLooks: SavedLookMeta[];
   onSelectSavedLook: (id: string) => void;
+  customLuts: CustomLutMeta[];
+  selectedCustomLutId: string | null;
+  onSelectCustomLut: (id: string) => void;
+  onImportCustomLut: () => void;
+  customPresets: CustomPreset[];
+  activePresetId: string | null;
+  onApplyCustomPreset: (preset: CustomPreset) => void;
   overlayConfig: OverlayConfig;
   onChangeOverlayConfig: (next: OverlayConfig) => void;
   onOpenOverlayDrawer: () => void;
@@ -161,6 +170,13 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
   activeReference,
   savedLooks,
   onSelectSavedLook,
+  customLuts,
+  selectedCustomLutId,
+  onSelectCustomLut,
+  onImportCustomLut,
+  customPresets,
+  activePresetId,
+  onApplyCustomPreset,
   overlayConfig,
   onChangeOverlayConfig,
   onOpenOverlayDrawer,
@@ -911,28 +927,64 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
           3. Live Grade, Overlay & Auto-Save
         </div>
 
-        <div className="grid grid-cols-2 gap-1 bg-[#171717] p-0.5 rounded border border-[#2f2f2f]">
+        {customPresets.length > 0 && (
+          <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#2e2e2e]">
+            <span className="text-[10.5px] text-[#dcdcdc] font-medium">
+              My Preset
+            </span>
+            <select
+              value={activePresetId ?? ""}
+              onChange={(e) => {
+                const found = customPresets.find(
+                  (p) => p.id === e.target.value
+                );
+                if (found) onApplyCustomPreset(found);
+              }}
+              className="max-w-[195px] px-2 py-1 rounded bg-[#171717] border border-[#363636] text-[10.5px] text-[#e5e5e5]"
+            >
+              <option value="">Apply Saved Preset...</option>
+              {customPresets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="grid grid-cols-3 gap-1 bg-[#171717] p-0.5 rounded border border-[#2f2f2f]">
           <button
             type="button"
             onClick={() => onChangeLiveGradeMode("adaptive")}
-            className={`py-1 rounded text-[10.5px] cursor-pointer ${
+            className={`py-1 rounded text-[10px] cursor-pointer ${
               liveGradeMode === "adaptive"
                 ? "bg-[#2e2e2e] text-white font-medium"
                 : "text-[#a4a4a4]"
             }`}
           >
-            Adaptive Auto-Grade
+            Adaptive
           </button>
           <button
             type="button"
             onClick={() => onChangeLiveGradeMode("reference")}
-            className={`py-1 rounded text-[10.5px] cursor-pointer ${
+            className={`py-1 rounded text-[10px] cursor-pointer ${
               liveGradeMode === "reference"
                 ? "bg-[#2e2e2e] text-white font-medium"
                 : "text-[#a4a4a4]"
             }`}
           >
-            Reference Match
+            Ref Match
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeLiveGradeMode("custom_lut")}
+            className={`py-1 rounded text-[10px] cursor-pointer ${
+              liveGradeMode === "custom_lut"
+                ? "bg-[#2e2e2e] text-white font-medium"
+                : "text-[#a4a4a4]"
+            }`}
+          >
+            .cube LUT
           </button>
         </div>
 
@@ -953,6 +1005,36 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
               <option value="film_emulation">Film Emulation</option>
               <option value="moody_editorial">Moody / Editorial</option>
             </select>
+          </div>
+        ) : liveGradeMode === "custom_lut" ? (
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[10.5px] text-[#c8c8c8]">3D LUT</span>
+            <div className="flex items-center gap-1 min-w-0">
+              <select
+                value={selectedCustomLutId ?? customLuts[0]?.id ?? ""}
+                onChange={(e) => {
+                  if (e.target.value) onSelectCustomLut(e.target.value);
+                }}
+                className="max-w-[150px] px-2 py-1 rounded bg-[#171717] border border-[#363636] text-[10.5px] text-[#e5e5e5]"
+              >
+                {customLuts.length === 0 ? (
+                  <option value="">No .cube imported</option>
+                ) : (
+                  customLuts.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} ({l.originalSize}³)
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                type="button"
+                onClick={onImportCustomLut}
+                className="px-2 py-1 rounded bg-[#2c2c2c] hover:bg-[#383838] border border-[#424242] text-[10px] text-[#e5e5e5] shrink-0 cursor-pointer"
+              >
+                Import
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">

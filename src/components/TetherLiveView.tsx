@@ -98,6 +98,7 @@ interface TetherLiveViewProps {
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
   filmstripCollapsed?: boolean;
   onToggleFilmstripCollapsed?: () => void;
+  externalHoldBefore?: boolean;
 }
 
 function computeAnchorPos(
@@ -228,6 +229,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   onQuickPrintLiveShot,
   filmstripCollapsed = false,
   onToggleFilmstripCollapsed,
+  externalHoldBefore = false,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -305,7 +307,7 @@ export const TetherLiveView: React.FC<TetherLiveViewProps> = ({
   } | null>(null);
 
   splitPosRef.current = splitPos;
-  holdBeforeRef.current = holdBefore;
+  holdBeforeRef.current = holdBefore || externalHoldBefore;
   fineTuneRef.current = fineTune;
   liveGradeRef.current = liveGradeEnabled;
 

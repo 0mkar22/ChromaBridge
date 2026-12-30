@@ -1,10 +1,13 @@
 pub mod adaptive;
 pub mod analyzer;
+pub mod crop;
 pub mod live_smoother;
 pub mod lut;
+pub mod lut_parser;
 pub mod raw_decoder;
 pub mod reference_match;
 pub mod sharpen;
+pub mod skin_smooth;
 
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -222,6 +225,9 @@ pub struct FineTuneParams {
     pub contrast: f32,
     /// Vibrance (-100 to +100)
     pub vibrance: f32,
+    /// Spatial skin-tone bilateral smoothing strength (0 to 100, applied post-LUT)
+    #[serde(default)]
+    pub skin_smoothing: f32,
     /// Spatial luminance Unsharp Mask strength (0 to 100, applied post-LUT)
     #[serde(default)]
     pub sharpness: f32,
@@ -244,6 +250,7 @@ impl Default for FineTuneParams {
             brightness: 0.0,
             contrast: 0.0,
             vibrance: 0.0,
+            skin_smoothing: 0.0,
             sharpness: 0.0,
             shadow_hue: 210.0,
             shadow_sat: 0.0,

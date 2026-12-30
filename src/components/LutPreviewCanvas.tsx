@@ -7,9 +7,12 @@ import React, {
 } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
+  Ban,
   Check,
   ChevronDown,
   ChevronUp,
+  Crop,
   Eye,
   FolderOpen,
   ImagePlus,
@@ -18,30 +21,71 @@ import {
   Plus,
   Printer,
   RotateCcw,
+  RotateCw,
   Save,
   Sparkles,
+  Star,
   Video,
   X,
 } from "lucide-react";
-import { WebGlLutRenderer } from "../lib/webglLutRenderer";
+import {
+  computeStraightenAutoScale,
+  WebGlLutRenderer,
+} from "../lib/webglLutRenderer";
+import {
+  computeCenteredPresetCropBox,
+  isIdentityCrop,
+  passesCullFilter,
+  resolveAspectTargetPhysicalRatio,
+} from "../lib/cullingHelpers";
 import { LivePrintCluster } from "./LivePrintCluster";
-import type {
-  Anchor9,
-  BatchFileItem,
-  FineTuneParams,
-  LiveFilmstripItem,
-  LoadedImagePayload,
-  OverlayConfig,
-  OverlayVisualAssets,
-  PreviewLutPayload,
-  PrintJobConfig,
+import {
+  DEFAULT_CROP_STRAIGHTEN,
+  type Anchor9,
+  type BatchFileItem,
+  type CropAspectPreset,
+  type CropStraightenParams,
+  type CullFilterMode,
+  type FineTuneParams,
+  type LiveFilmstripItem,
+  type LoadedImagePayload,
+  type OverlayConfig,
+  type OverlayVisualAssets,
+  type PhotoCullState,
+  type PreviewLutPayload,
+  type PrintJobConfig,
 } from "../types/chroma";
+
+type CropDragHandle =
+  | "move"
+  | "nw"
+  | "n"
+  | "ne"
+  | "e"
+  | "se"
+  | "s"
+  | "sw"
+  | "w";
+
+const ASPECT_PRESETS: Array<{ key: CropAspectPreset; label: string }> = [
+  { key: "free", label: "Free" },
+  { key: "original", label: "Original" },
+  { key: "4x6", label: "4×6" },
+  { key: "5x7", label: "5×7" },
+  { key: "1x1", label: "1:1" },
+  { key: "4x5", label: "4:5" },
+  { key: "16x9", label: "16:9" },
+];
 
 interface LutPreviewCanvasProps {
   loadedImage: LoadedImagePayload | null;
   activeSourcePath?: string | null;
   previewLut: PreviewLutPayload | null;
   fineTune: FineTuneParams;
+  crop: CropStraightenParams;
+  onChangeCrop: (next: CropStraightenParams) => void;
+  externalHoldBefore?: boolean;
+  zoomCommand?: { seq: number; action: "in" | "out" | "reset" } | null;
   overlayConfig: OverlayConfig;
   overlayAssets: OverlayVisualAssets;
   liveFilmstrip: LiveFilmstripItem[];
@@ -50,6 +94,11 @@ interface LutPreviewCanvasProps {
   folderName?: string | null;
   folderItems?: BatchFileItem[];
   folderThumbs?: Record<string, string>;
+  photoCullMap: Record<string, PhotoCullState>;
+  cullFilter: CullFilterMode;
+  onChangeCullFilter: (f: CullFilterMode) => void;
+  onSetPhotoRating: (photoKey: string, rating: number) => void;
+  onTogglePhotoRejected: (photoKey: string) => void;
   filmstripCollapsed: boolean;
   onToggleFilmstripCollapsed: () => void;
   onSelectFolderItem?: (path: string) => void;
@@ -128,6 +177,10 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   activeSourcePath = null,
   previewLut,
   fineTune,
+  crop,
+  onChangeCrop,
+  externalHoldBefore = false,
+  zoomCommand = null,
   overlayConfig,
   overlayAssets,
   liveFilmstrip,
@@ -136,6 +189,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   folderName = null,
   folderItems = [],
   folderThumbs = {},
+  photoCullMap,
+  cullFilter,
+  onChangeCullFilter,
+  onSetPhotoRating,
+  onTogglePhotoRejected,
   filmstripCollapsed,
   onToggleFilmstripCollapsed,
   onSelectFolderItem,
@@ -177,11 +235,23 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     height: number;
   }>({ width: 600, height: 400 });
 
+  // Interactive Crop & Straighten state
+  const [cropEditing, setCropEditing] = useState<boolean>(false);
+  const [activeCropDrag, setActiveCropDrag] = useState<CropDragHandle | null>(
+    null
+  );
+  const [draggingStraighten, setDraggingStraighten] = useState<boolean>(false);
+  const cropDragStartRef = useRef<{
+    handle: CropDragHandle;
+    startClientX: number;
+    startClientY: number;
+    startCrop: CropStraightenParams;
+  } | null>(null);
+
   // Main Frame Zoom & Pan state (`zoom === 1.0` => Fit)
   const [zoom, setZoom] = useState<number>(1.0);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState<boolean>(false);
-  const [spacePressed, setSpacePressed] = useState<boolean>(false);
 
   const zoomRef = useRef<number>(zoom);
   const panRef = useRef<{ x: number; y: number }>(pan);
@@ -195,14 +265,72 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     origY: number;
   } | null>(null);
 
-  // Ratio mapping `Fit` (`zoom = 1.0`) to `100%` (1:1 native proxy texel inspection) and up to `400%`
+  const effectiveHoldBefore = holdBefore || externalHoldBefore;
+
+  // Post-quarter-turn proxy & original dimensions
+  const postRotDims = useMemo(() => {
+    if (!loadedImage) {
+      return {
+        proxyW: 1024,
+        proxyH: 768,
+        origW: 1024,
+        origH: 768,
+        aspect: 4 / 3,
+      };
+    }
+    const swapped =
+      crop.quarterTurnsCw % 360 === 90 || crop.quarterTurnsCw % 360 === 270;
+    const proxyW = swapped ? loadedImage.proxyHeight : loadedImage.proxyWidth;
+    const proxyH = swapped ? loadedImage.proxyWidth : loadedImage.proxyHeight;
+    const origW = swapped ? loadedImage.origHeight : loadedImage.origWidth;
+    const origH = swapped ? loadedImage.origWidth : loadedImage.origHeight;
+    return {
+      proxyW,
+      proxyH,
+      origW,
+      origH,
+      aspect: proxyW / Math.max(1, proxyH),
+    };
+  }, [loadedImage, crop.quarterTurnsCw]);
+
+  const effectiveCroppedOrigDims = useMemo(() => {
+    const scale = computeStraightenAutoScale(
+      crop.straightenDeg,
+      postRotDims.aspect
+    );
+    const w = Math.max(
+      1,
+      Math.round((postRotDims.origW * crop.width) / scale)
+    );
+    const h = Math.max(
+      1,
+      Math.round((postRotDims.origH * crop.height) / scale)
+    );
+    return { width: w, height: h };
+  }, [postRotDims, crop.width, crop.height, crop.straightenDeg]);
+
+  // Display aspect ratio: full post-rot aspect while editing crop, cropped aspect when committed
+  const stageDisplayAspect = useMemo(() => {
+    if (cropEditing) {
+      return postRotDims.aspect;
+    }
+    return (
+      (postRotDims.proxyW * crop.width) /
+      Math.max(1, postRotDims.proxyH * crop.height)
+    );
+  }, [cropEditing, postRotDims, crop.width, crop.height]);
+
   const zoom100Ratio = useMemo(() => {
     if (!loadedImage || !fittedSize || fittedSize.width <= 0) return 2.0;
-    const rawRatio = loadedImage.proxyWidth / fittedSize.width;
+    const activeTexW = postRotDims.proxyW * (cropEditing ? 1 : crop.width);
+    const rawRatio = activeTexW / fittedSize.width;
     return rawRatio > 1.08 ? rawRatio : 1.0;
-  }, [loadedImage, fittedSize]);
+  }, [loadedImage, fittedSize, postRotDims.proxyW, cropEditing, crop.width]);
 
-  const maxZoom = useMemo(() => Math.max(4.0, zoom100Ratio * 4.0), [zoom100Ratio]);
+  const maxZoom = useMemo(
+    () => Math.max(4.0, zoom100Ratio * 4.0),
+    [zoom100Ratio]
+  );
 
   const clampPan = useCallback(
     (
@@ -219,8 +347,8 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
       const stg = stageOverride ?? stageDims;
       if (!fit) return { x: 0, y: 0 };
 
-      const availW = Math.max(40, stg.width - 16);
-      const availH = Math.max(40, stg.height - 16);
+      const availW = Math.max(40, stg.width - 20);
+      const availH = Math.max(40, stg.height - 20);
       const maxX = Math.max(0, (fit.width * targetZoom - availW) * 0.5 + 20);
       const maxY = Math.max(0, (fit.height * targetZoom - availH) * 0.5 + 20);
 
@@ -261,47 +389,26 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     [maxZoom, clampPan]
   );
 
-  // Reset zoom to Fit automatically whenever a new photo is loaded
+  // Imperative zoom triggers from global `+` / `-` / `0` keyboard shortcuts
+  useEffect(() => {
+    if (!zoomCommand || cropEditing) return;
+    if (zoomCommand.action === "in") {
+      applyZoomAnchoredAt(zoomRef.current * 1.35);
+    } else if (zoomCommand.action === "out") {
+      applyZoomAnchoredAt(zoomRef.current / 1.35);
+    } else {
+      resetZoomToFit();
+    }
+  }, [zoomCommand?.seq]);
+
+  // Reset zoom & exit crop editing when a different photo is loaded
   const photoIdentityKey = loadedImage
     ? `${loadedImage.sourcePath ?? ""}::${loadedImage.sourceLabel}::${loadedImage.origWidth}x${loadedImage.origHeight}`
     : "";
   useEffect(() => {
     resetZoomToFit();
+    setCropEditing(false);
   }, [photoIdentityKey, resetZoomToFit]);
-
-  // Spacebar-hold pan modifier (ignored while typing inside form inputs)
-  useEffect(() => {
-    const isEditable = (el: EventTarget | null): boolean => {
-      if (!(el instanceof HTMLElement)) return false;
-      const tag = el.tagName;
-      return (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        el.isContentEditable
-      );
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !isEditable(e.target)) {
-        e.preventDefault();
-        setSpacePressed(true);
-      }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        setSpacePressed(false);
-      }
-    };
-    const onBlur = () => setSpacePressed(false);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, []);
 
   const syncCanvasOverlayBounds = useCallback(() => {
     const stage = stageRef.current;
@@ -313,24 +420,28 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     const stg = { width: sRect.width, height: sRect.height };
     setStageDims(stg);
 
-    const availW = Math.max(40, sRect.width - 16);
-    const availH = Math.max(40, sRect.height - 16);
-    const imgAspect =
-      loadedImage.proxyWidth / Math.max(1, loadedImage.proxyHeight);
+    // Reserve extra bottom clearance while Crop toolbar is open
+    const bottomReserve = cropEditing ? 110 : 20;
+    const availW = Math.max(60, sRect.width - 24);
+    const availH = Math.max(60, sRect.height - bottomReserve);
 
     let drawW = availW;
-    let drawH = drawW / imgAspect;
+    let drawH = drawW / Math.max(0.05, stageDisplayAspect);
     if (drawH > availH) {
       drawH = availH;
-      drawW = drawH * imgAspect;
+      drawW = drawH * stageDisplayAspect;
     }
-    drawW = Math.round(drawW);
-    drawH = Math.round(drawH);
+    drawW = Math.max(40, Math.round(drawW));
+    drawH = Math.max(40, Math.round(drawH));
 
     const nextFit = { width: drawW, height: drawH };
     setFittedSize(nextFit);
     setPan((prev) => clampPan(prev.x, prev.y, zoomRef.current, nextFit, stg));
-  }, [loadedImage, clampPan]);
+  }, [loadedImage, stageDisplayAspect, cropEditing, clampPan]);
+
+  useEffect(() => {
+    syncCanvasOverlayBounds();
+  }, [syncCanvasOverlayBounds]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -356,10 +467,10 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     return () => ro.disconnect();
   }, [syncCanvasOverlayBounds]);
 
-  // Cursor-centered mouse wheel & trackpad pinch zoom
+  // Cursor-centered mouse wheel & trackpad pinch zoom (paused while Crop handles are open)
   useEffect(() => {
     const stage = stageRef.current;
-    if (!stage || !loadedImage) return;
+    if (!stage || !loadedImage || cropEditing) return;
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -373,7 +484,7 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
 
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
-  }, [loadedImage, applyZoomAnchoredAt]);
+  }, [loadedImage, cropEditing, applyZoomAnchoredAt]);
 
   useEffect(() => {
     if (!loadedImage || !rendererRef.current || !canvasRef.current) return;
@@ -381,8 +492,6 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     const img = new Image();
     img.onload = () => {
       if (cancelled || !rendererRef.current || !canvasRef.current) return;
-      canvasRef.current.width = img.naturalWidth;
-      canvasRef.current.height = img.naturalHeight;
       rendererRef.current.setImage(img);
       setImageReadySeq((s) => s + 1);
       requestAnimationFrame(() => syncCanvasOverlayBounds());
@@ -393,6 +502,45 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     };
   }, [loadedImage, syncCanvasOverlayBounds]);
 
+  // Sync WebGL2 drawingBuffer dimensions to post-rotation & crop proportions so pixels stay sharp
+  useEffect(() => {
+    if (!canvasRef.current || !loadedImage) return;
+    const wFrac = cropEditing ? 1 : crop.width;
+    const hFrac = cropEditing ? 1 : crop.height;
+    const targetW = Math.max(64, Math.round(postRotDims.proxyW * wFrac));
+    const targetH = Math.max(64, Math.round(postRotDims.proxyH * hFrac));
+    if (
+      canvasRef.current.width !== targetW ||
+      canvasRef.current.height !== targetH
+    ) {
+      canvasRef.current.width = targetW;
+      canvasRef.current.height = targetH;
+    }
+  }, [
+    loadedImage,
+    postRotDims.proxyW,
+    postRotDims.proxyH,
+    crop.width,
+    crop.height,
+    cropEditing,
+    imageReadySeq,
+  ]);
+
+  const glCropOverride = useMemo(
+    () => ({
+      rect: (cropEditing
+        ? [0, 0, 1, 1]
+        : [crop.x, crop.y, crop.width, crop.height]) as [
+        number,
+        number,
+        number,
+        number,
+      ],
+      straightenDeg: crop.straightenDeg,
+    }),
+    [cropEditing, crop.x, crop.y, crop.width, crop.height, crop.straightenDeg]
+  );
+
   useEffect(() => {
     if (!rendererRef.current) return;
     if (previewLut) {
@@ -400,15 +548,37 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     } else {
       rendererRef.current.uploadIdentityLut(17);
     }
-    rendererRef.current.render(splitPos, holdBefore, fineTune);
+    rendererRef.current.render(
+      cropEditing ? 0.0 : splitPos,
+      effectiveHoldBefore,
+      fineTune,
+      false,
+      crop.quarterTurnsCw,
+      glCropOverride
+    );
   }, [previewLut, imageReadySeq]);
 
   useEffect(() => {
     if (!rendererRef.current || !loadedImage) return;
-    rendererRef.current.render(splitPos, holdBefore, fineTune);
-  }, [splitPos, holdBefore, fineTune, loadedImage, imageReadySeq]);
+    rendererRef.current.render(
+      cropEditing ? 0.0 : splitPos,
+      effectiveHoldBefore,
+      fineTune,
+      false,
+      crop.quarterTurnsCw,
+      glCropOverride
+    );
+  }, [
+    splitPos,
+    effectiveHoldBefore,
+    fineTune,
+    loadedImage,
+    imageReadySeq,
+    crop.quarterTurnsCw,
+    glCropOverride,
+    cropEditing,
+  ]);
 
-  // `getBoundingClientRect()` on the transformed canvas maps screen X accurately even when zoomed & panned!
   const updateSplitFromClientX = useCallback((clientX: number) => {
     const el = canvasRef.current;
     if (!el) return;
@@ -430,7 +600,7 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     };
   }, [isDraggingSplit, updateSplitFromClientX]);
 
-  // Clamped drag-to-pan when zoomed in (or Space + drag)
+  // Clamped drag-to-pan when zoomed in
   useEffect(() => {
     if (!isPanning) return;
     const onMove = (e: PointerEvent) => {
@@ -452,8 +622,204 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     };
   }, [isPanning, clampPan]);
 
+  // Interactive Crop Box Dragging & Handle Resizing (with locked aspect-ratio support)
+  useEffect(() => {
+    if (!activeCropDrag || !fittedSize) return;
+    const fitW = Math.max(1, fittedSize.width);
+    const fitH = Math.max(1, fittedSize.height);
+
+    const onMove = (e: PointerEvent) => {
+      const st = cropDragStartRef.current;
+      if (!st) return;
+      const dx = (e.clientX - st.startClientX) / fitW;
+      const dy = (e.clientY - st.startClientY) / fitH;
+      const s = st.startCrop;
+      const minEdge = 0.08;
+
+      if (st.handle === "move") {
+        const nx = Math.min(1 - s.width, Math.max(0, s.x + dx));
+        const ny = Math.min(1 - s.height, Math.max(0, s.y + dy));
+        onChangeCrop({ ...s, x: nx, y: ny });
+        return;
+      }
+
+      let left = s.x;
+      let right = s.x + s.width;
+      let top = s.y;
+      let bottom = s.y + s.height;
+
+      if (st.handle.includes("w")) {
+        left = Math.min(right - minEdge, Math.max(0, left + dx));
+      }
+      if (st.handle.includes("e")) {
+        right = Math.max(left + minEdge, Math.min(1, right + dx));
+      }
+      if (st.handle.includes("n")) {
+        top = Math.min(bottom - minEdge, Math.max(0, top + dy));
+      }
+      if (st.handle.includes("s")) {
+        bottom = Math.max(top + minEdge, Math.min(1, bottom + dy));
+      }
+
+      let newW = right - left;
+      let newH = bottom - top;
+
+      const targetPhys = resolveAspectTargetPhysicalRatio(
+        s.aspectPreset,
+        s.aspectLandscape,
+        postRotDims.aspect
+      );
+      if (targetPhys) {
+        const normRatio = targetPhys / Math.max(0.01, postRotDims.aspect);
+        if (st.handle === "n" || st.handle === "s") {
+          newW = newH * normRatio;
+          const cx = (left + right) * 0.5;
+          left = cx - newW * 0.5;
+          right = cx + newW * 0.5;
+        } else {
+          newH = newW / normRatio;
+          if (st.handle === "e" || st.handle === "w") {
+            const cy = (top + bottom) * 0.5;
+            top = cy - newH * 0.5;
+            bottom = cy + newH * 0.5;
+          } else if (st.handle.includes("n")) {
+            top = bottom - newH;
+          } else {
+            bottom = top + newH;
+          }
+        }
+
+        // Clamp locked-aspect box inside [0, 1]^2 without breaking ratio
+        if (newW > 1.0) {
+          newW = 1.0;
+          newH = newW / normRatio;
+        }
+        if (newH > 1.0) {
+          newH = 1.0;
+          newW = newH * normRatio;
+        }
+        if (newW < minEdge) {
+          newW = minEdge;
+          newH = newW / normRatio;
+        }
+        if (newH < minEdge) {
+          newH = minEdge;
+          newW = newH * normRatio;
+        }
+        const clampedX = Math.min(1 - newW, Math.max(0, left));
+        const clampedY = Math.min(1 - newH, Math.max(0, top));
+        onChangeCrop({
+          ...s,
+          x: clampedX,
+          y: clampedY,
+          width: newW,
+          height: newH,
+        });
+        return;
+      }
+
+      onChangeCrop({
+        ...s,
+        x: left,
+        y: top,
+        width: newW,
+        height: newH,
+      });
+    };
+
+    const onUp = () => {
+      setActiveCropDrag(null);
+      cropDragStartRef.current = null;
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [activeCropDrag, fittedSize, postRotDims.aspect, onChangeCrop]);
+
+  const startCropDrag = (
+    handle: CropDragHandle,
+    e: React.PointerEvent<HTMLElement>
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    cropDragStartRef.current = {
+      handle,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startCrop: crop,
+    };
+    setActiveCropDrag(handle);
+  };
+
+  const handleSelectAspectPreset = (preset: CropAspectPreset) => {
+    if (preset === "free") {
+      onChangeCrop({ ...crop, aspectPreset: "free" });
+      return;
+    }
+    const defaultLandscape =
+      preset === "original" ? postRotDims.aspect >= 1 : crop.aspectLandscape;
+    const box = computeCenteredPresetCropBox(
+      preset,
+      defaultLandscape,
+      postRotDims.aspect
+    );
+    onChangeCrop({
+      ...crop,
+      ...box,
+      aspectPreset: preset,
+      aspectLandscape: defaultLandscape,
+    });
+  };
+
+  const handleFlipCropOrientation = () => {
+    if (crop.aspectPreset === "free" || crop.aspectPreset === "1x1") return;
+    const nextLandscape = !crop.aspectLandscape;
+    const box = computeCenteredPresetCropBox(
+      crop.aspectPreset,
+      nextLandscape,
+      postRotDims.aspect
+    );
+    onChangeCrop({
+      ...crop,
+      ...box,
+      aspectLandscape: nextLandscape,
+    });
+  };
+
+  const handleRotate90Cw = () => {
+    const nextQt = (crop.quarterTurnsCw + 90) % 360;
+    const nextPostRotAspect =
+      postRotDims.aspect > 0 ? 1 / postRotDims.aspect : 1;
+    if (crop.aspectPreset !== "free") {
+      const nextLandscape =
+        crop.aspectPreset === "original"
+          ? nextPostRotAspect >= 1
+          : !crop.aspectLandscape;
+      const box = computeCenteredPresetCropBox(
+        crop.aspectPreset,
+        nextLandscape,
+        nextPostRotAspect
+      );
+      onChangeCrop({
+        ...crop,
+        ...box,
+        quarterTurnsCw: nextQt,
+        aspectLandscape: nextLandscape,
+      });
+    } else {
+      onChangeCrop({
+        ...crop,
+        quarterTurnsCw: nextQt,
+      });
+    }
+  };
+
   const handleDoubleClickImage = (e: React.MouseEvent) => {
-    if (!loadedImage || !stageRef.current) return;
+    if (!loadedImage || !stageRef.current || cropEditing) return;
     if (zoom > 1.01) {
       resetZoomToFit();
       return;
@@ -461,7 +827,6 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     const rect = stageRef.current.getBoundingClientRect();
     const cx = e.clientX - (rect.left + rect.width * 0.5);
     const cy = e.clientY - (rect.top + rect.height * 0.5);
-    // Toggle to 100% (1:1 native pixel inspection; fallback 2.0x if image is smaller than viewport)
     const target1to1 = zoom100Ratio > 1.08 ? zoom100Ratio : 2.0;
     applyZoomAnchoredAt(target1to1, cx, cy);
   };
@@ -472,13 +837,14 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     return `${pct}%`;
   }, [zoom, zoom100Ratio]);
 
-  // Compute exact pixel-identical Frame, Logo, and QR geometry inside local `fittedSize` space
+  // Compute exact pixel-identical Frame, Logo, and QR geometry inside local `fittedSize` space (hidden while editing crop)
   const overlayGeometry = useMemo(() => {
-    if (!loadedImage || !fittedSize) return null;
+    if (!loadedImage || !fittedSize || cropEditing) return null;
     const cw = fittedSize.width;
     const ch = fittedSize.height;
     const shorter = Math.min(cw, ch);
-    const isLandscape = loadedImage.origWidth >= loadedImage.origHeight;
+    const isLandscape =
+      effectiveCroppedOrigDims.width >= effectiveCroppedOrigDims.height;
 
     const framePreview = overlayConfig.enableFrame
       ? isLandscape
@@ -561,7 +927,15 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
 
     if (!framePreview && !logoBox && !qrBox) return null;
     return { framePreview, logoBox, qrBox };
-  }, [loadedImage, fittedSize, overlayConfig, overlayAssets]);
+  }, [
+    loadedImage,
+    fittedSize,
+    cropEditing,
+    effectiveCroppedOrigDims.width,
+    effectiveCroppedOrigDims.height,
+    overlayConfig,
+    overlayAssets,
+  ]);
 
   const hasLiveStrip = liveActive || liveFilmstrip.length > 0;
   const hasFolderStrip = folderItems.length > 0;
@@ -572,7 +946,13 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
       : hasLiveStrip
       ? "live"
       : "folder";
-  const isZoomedOrPanMode = zoom > 1.005 || spacePressed;
+  const isZoomed = zoom > 1.005;
+  const cropIsModified = !isIdentityCrop(crop);
+  const activePhotoCullKey =
+    activeSourcePath ?? loadedImage?.sourcePath ?? loadedImage?.sourceLabel ?? "";
+  const activePhotoCull = activePhotoCullKey
+    ? photoCullMap[activePhotoCullKey]
+    : undefined;
 
   useEffect(() => {
     if (liveActive || liveFilmstrip.length > 0) {
@@ -582,24 +962,47 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
     }
   }, [liveActive, liveFilmstrip.length, folderItems.length]);
 
+  const filteredLiveFilmstrip = useMemo(
+    () =>
+      liveFilmstrip.filter((shot) =>
+        passesCullFilter(photoCullMap[shot.sourcePath], cullFilter)
+      ),
+    [liveFilmstrip, photoCullMap, cullFilter]
+  );
+
+  const filteredFolderItems = useMemo(
+    () =>
+      folderItems.filter((item) =>
+        passesCullFilter(photoCullMap[item.path], cullFilter)
+      ),
+    [folderItems, photoCullMap, cullFilter]
+  );
+
+  const showRuleOfThirdsGrid =
+    cropEditing && (Boolean(activeCropDrag) || draggingStraighten);
+
   return (
     <section className="bg-[#141414] flex flex-col min-w-0 flex-1 min-h-0 h-full">
       <div
         ref={stageRef}
         className={`relative flex items-center justify-center w-full p-3 overflow-hidden select-none transition-colors flex-1 min-h-0 ${
+          cropEditing ? "pb-24" : ""
+        } ${
           isDragHovering
             ? "bg-[#2680eb]/10 ring-2 ring-inset ring-[#2680eb]"
             : ""
         }`}
       >
-        {/* Unified Zoom & Pan Stage Wrapper: keeps WebGL2 Canvas, Post-LUT Frame/Logo/QR, and Split Handle 100% pixel-locked */}
+        {/* Unified Zoom & Pan Stage Wrapper */}
         <div
           style={
             fittedSize
               ? {
                   width: `${fittedSize.width}px`,
                   height: `${fittedSize.height}px`,
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                  transform: cropEditing
+                    ? undefined
+                    : `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
                   transformOrigin: "center center",
                 }
               : undefined
@@ -608,9 +1011,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
           className={`relative shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
             loadedImage ? "block" : "hidden"
           } ${
-            isPanning
+            cropEditing
+              ? "cursor-default"
+              : isPanning
               ? "cursor-grabbing"
-              : isZoomedOrPanMode
+              : isZoomed
               ? "cursor-grab"
               : "cursor-ew-resize"
           }`}
@@ -618,8 +1023,8 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
           <canvas
             ref={canvasRef}
             onPointerDown={(e) => {
-              if (!loadedImage) return;
-              if (isZoomedOrPanMode) {
+              if (!loadedImage || cropEditing) return;
+              if (isZoomed) {
                 e.preventDefault();
                 panStartRef.current = {
                   startX: e.clientX,
@@ -636,11 +1041,114 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
             className="block w-full h-full"
           />
 
+          {/* Interactive Non-Destructive Crop & Straighten Overlay */}
+          {loadedImage && fittedSize && cropEditing && (
+            <div className="absolute inset-0 z-20 select-none">
+              {/* 4 Dimmed Exterior Masks */}
+              <div
+                style={{
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  height: `${(crop.y * 100).toFixed(3)}%`,
+                }}
+                className="absolute bg-black/62 pointer-events-none"
+              />
+              <div
+                style={{
+                  left: 0,
+                  right: 0,
+                  top: `${((crop.y + crop.height) * 100).toFixed(3)}%`,
+                  bottom: 0,
+                }}
+                className="absolute bg-black/62 pointer-events-none"
+              />
+              <div
+                style={{
+                  left: 0,
+                  top: `${(crop.y * 100).toFixed(3)}%`,
+                  width: `${(crop.x * 100).toFixed(3)}%`,
+                  height: `${(crop.height * 100).toFixed(3)}%`,
+                }}
+                className="absolute bg-black/62 pointer-events-none"
+              />
+              <div
+                style={{
+                  left: `${((crop.x + crop.width) * 100).toFixed(3)}%`,
+                  right: 0,
+                  top: `${(crop.y * 100).toFixed(3)}%`,
+                  height: `${(crop.height * 100).toFixed(3)}%`,
+                }}
+                className="absolute bg-black/62 pointer-events-none"
+              />
+
+              {/* Active Crop Box + Rule-of-Thirds Grid + 8 Resize Handles */}
+              <div
+                style={{
+                  left: `${(crop.x * 100).toFixed(3)}%`,
+                  top: `${(crop.y * 100).toFixed(3)}%`,
+                  width: `${(crop.width * 100).toFixed(3)}%`,
+                  height: `${(crop.height * 100).toFixed(3)}%`,
+                }}
+                onPointerDown={(e) => startCropDrag("move", e)}
+                className="absolute border-[1.5px] border-white shadow-[0_0_0_1px_rgba(0,0,0,0.65)] cursor-move"
+              >
+                {/* Rule-of-Thirds Grid (highlighted while dragging handles or straightening) */}
+                <div
+                  className={`absolute inset-0 pointer-events-none transition-opacity duration-150 ${
+                    showRuleOfThirdsGrid ? "opacity-90" : "opacity-30"
+                  }`}
+                >
+                  <div className="absolute inset-y-0 left-1/3 w-px bg-white/75" />
+                  <div className="absolute inset-y-0 left-2/3 w-px bg-white/75" />
+                  <div className="absolute inset-x-0 top-1/3 h-px bg-white/75" />
+                  <div className="absolute inset-x-0 top-2/3 h-px bg-white/75" />
+                </div>
+
+                {/* 4 Corner Handles */}
+                <div
+                  onPointerDown={(e) => startCropDrag("nw", e)}
+                  className="absolute -top-1.5 -left-1.5 w-3.5 h-3.5 bg-white border border-[#141414] rounded-xs cursor-nwse-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("ne", e)}
+                  className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 bg-white border border-[#141414] rounded-xs cursor-nesw-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("sw", e)}
+                  className="absolute -bottom-1.5 -left-1.5 w-3.5 h-3.5 bg-white border border-[#141414] rounded-xs cursor-nesw-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("se", e)}
+                  className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 bg-white border border-[#141414] rounded-xs cursor-nwse-resize shadow"
+                />
+
+                {/* 4 Edge Handles */}
+                <div
+                  onPointerDown={(e) => startCropDrag("n", e)}
+                  className="absolute -top-1 left-1/2 -translate-x-1/2 w-6 h-2 bg-white border border-[#141414] rounded-xs cursor-ns-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("s", e)}
+                  className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-6 h-2 bg-white border border-[#141414] rounded-xs cursor-ns-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("w", e)}
+                  className="absolute top-1/2 -left-1 -translate-y-1/2 w-2 h-6 bg-white border border-[#141414] rounded-xs cursor-ew-resize shadow"
+                />
+                <div
+                  onPointerDown={(e) => startCropDrag("e", e)}
+                  className="absolute top-1/2 -right-1 -translate-y-1/2 w-2 h-6 bg-white border border-[#141414] rounded-xs cursor-ew-resize shadow"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Post-LUT Live Preview Overlay Layer (Frame -> Logo -> Crisp QR), clipped to 'After' side */}
-          {loadedImage && fittedSize && overlayGeometry && (
+          {loadedImage && fittedSize && overlayGeometry && !cropEditing && (
             <div
               style={{
-                clipPath: holdBefore
+                clipPath: effectiveHoldBefore
                   ? "inset(0 100% 0 0)"
                   : `inset(0 0 0 ${(splitPos * 100).toFixed(3)}%)`,
               }}
@@ -686,34 +1194,37 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
             </div>
           )}
 
-          {/* Dedicated Before/After Split Handle (stops propagation so dragging handle never triggers canvas pan!) */}
-          {loadedImage && fittedSize && !holdBefore && (
-            <div
-              style={{
-                left: `${(splitPos * 100).toFixed(3)}%`,
-                transform: `translateX(-50%) scaleX(${1 / zoom})`,
-              }}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                setIsDraggingSplit(true);
-              }}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                setSplitPos(0.5);
-              }}
-              title="Drag Before/After split line (double-click handle for 50%)"
-              className="absolute inset-y-0 w-5 flex items-center justify-center cursor-ew-resize z-10"
-            >
-              <div className="h-full w-px bg-white/80 shadow-[0_0_4px_rgba(0,0,0,0.9)] pointer-events-none" />
+          {/* Dedicated Before/After Split Handle */}
+          {loadedImage &&
+            fittedSize &&
+            !effectiveHoldBefore &&
+            !cropEditing && (
               <div
-                style={{ transform: `scaleY(${1 / zoom})` }}
-                className="absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#181818]/92 border border-white/85 flex items-center justify-center text-white shadow-md pointer-events-none"
+                style={{
+                  left: `${(splitPos * 100).toFixed(3)}%`,
+                  transform: `translateX(-50%) scaleX(${1 / zoom})`,
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setIsDraggingSplit(true);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setSplitPos(0.5);
+                }}
+                title="Drag Before/After split line (double-click handle for 50%)"
+                className="absolute inset-y-0 w-5 flex items-center justify-center cursor-ew-resize z-10"
               >
-                <MoveHorizontal className="w-3 h-3" />
+                <div className="h-full w-px bg-white/80 shadow-[0_0_4px_rgba(0,0,0,0.9)] pointer-events-none" />
+                <div
+                  style={{ transform: `scaleY(${1 / zoom})` }}
+                  className="absolute top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#181818]/92 border border-white/85 flex items-center justify-center text-white shadow-md pointer-events-none"
+                >
+                  <MoveHorizontal className="w-3 h-3" />
+                </div>
               </div>
-            </div>
-          )}
+            )}
         </div>
 
         {!loadedImage && (
@@ -769,33 +1280,77 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
 
         {loadedImage && (
           <>
-            {/* Top-left metadata pill */}
-            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#141414]/92 border border-[#363636] text-[11px] text-[#dcdcdc] pointer-events-none max-w-[58%] z-20">
+            {/* Top-left metadata + active Star/Reject badge pill */}
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#141414]/92 border border-[#363636] text-[11px] text-[#dcdcdc] pointer-events-none max-w-[56%] z-20">
               {loadedImage.sourceIsRaw && (
                 <span className="px-1 rounded-xs bg-[#e68619] text-[#141414] font-bold tracking-tight">
                   RAW
+                </span>
+              )}
+              {cropIsModified && (
+                <span className="px-1 rounded-xs bg-[#2680eb]/30 border border-[#2680eb]/70 text-[#9ecbff] text-[9.5px] font-semibold">
+                  Cropped
                 </span>
               )}
               <span className="truncate font-medium">
                 {loadedImage.sourceLabel}
               </span>
               <span className="text-[#a4a4a4] tabular-nums shrink-0">
-                {loadedImage.origWidth}×{loadedImage.origHeight}
+                {effectiveCroppedOrigDims.width}×{effectiveCroppedOrigDims.height}
               </span>
+              {activePhotoCull?.rejected ? (
+                <span className="flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#421c20] border border-[#7c3238] text-[#ff9ea3] text-[10px] font-semibold shrink-0">
+                  <Ban className="w-2.5 h-2.5" />
+                  <span>Rejected</span>
+                </span>
+              ) : (activePhotoCull?.rating ?? 0) > 0 ? (
+                <span className="flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[#332712] border border-[#6e5220] text-[#ffd17a] text-[10px] font-semibold tabular-nums shrink-0">
+                  <Star className="w-2.5 h-2.5 fill-[#ffd17a]" />
+                  <span>{activePhotoCull?.rating}</span>
+                </span>
+              ) : null}
             </div>
 
-            {/* Top-right Compare, Back to Live View & Expand buttons */}
-            <div className="absolute top-2.5 right-2.5 flex items-center gap-1 z-20">
+            {/* Top-right Crop & Straighten, Rotate 90°, Compare (\), & Back to Live View */}
+            <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 z-20">
               {onReturnToLiveView && (
                 <button
                   type="button"
                   onClick={onReturnToLiveView}
-                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] border border-[#3892ff] text-white text-[10.5px] font-semibold cursor-pointer shadow-sm"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] border border-[#3892ff] text-white text-[11px] font-semibold cursor-pointer shadow-sm"
                 >
-                  <Video className="w-3 h-3" />
+                  <Video className="w-3.5 h-3.5" />
                   <span>Back to Live View</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  resetZoomToFit();
+                  setCropEditing((v) => !v);
+                }}
+                title="Interactive Crop & Straighten"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
+                  cropEditing
+                    ? "bg-[#2680eb] border-[#3892ff] text-white"
+                    : cropIsModified
+                    ? "bg-[#1a293a]/95 border-[#2f5d8c] text-[#9ecbff] hover:border-[#4b85c2]"
+                    : "bg-[#141414]/92 border-[#3a3a3a] text-[#d8d8d8] hover:border-[#5a5a5a]"
+                }`}
+              >
+                <Crop className="w-3.5 h-3.5" />
+                <span>{cropEditing ? "Done Crop" : "Crop"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRotate90Cw}
+                title="Rotate 90° clockwise (R)"
+                className="p-1.5 rounded bg-[#141414]/92 border border-[#3a3a3a] hover:border-[#5a5a5a] text-[#d8d8d8] hover:text-white cursor-pointer transition-colors"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
 
               <button
                 type="button"
@@ -805,111 +1360,216 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 }}
                 onPointerUp={() => setHoldBefore(false)}
                 onPointerLeave={() => setHoldBefore(false)}
-                title="Hold to view full ungraded original (hides LUT, sharpening & overlays)"
+                title="Hold (or hold \ key) to view ungraded original"
                 className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
-                  holdBefore
+                  effectiveHoldBefore
                     ? "bg-[#2680eb] border-[#3892ff] text-white"
                     : "bg-[#141414]/92 border-[#3a3a3a] text-[#d8d8d8] hover:border-[#5a5a5a]"
                 }`}
               >
                 <Eye className="w-3.5 h-3.5" />
-                <span>{holdBefore ? "Original" : "Compare"}</span>
+                <span>{effectiveHoldBefore ? "Original" : "Compare"}</span>
               </button>
             </div>
 
-            {/* Bottom HUD: Before/Split% | Optional Live Cam Direct Print | Floating Zoom HUD + Active Grade */}
-            <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none text-[10.5px] z-20">
-              <div className="flex items-center gap-1">
-                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#c0c0c0] border border-[#2f2f2f]">
-                  Before
-                </span>
-                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#cfcfcf] tabular-nums border border-[#2f2f2f] hidden sm:inline-block">
-                  Split {Math.round(splitPos * 100)}%
-                </span>
-              </div>
+            {/* Floating Interactive Crop & Straighten Toolbar (when Crop Mode is active) */}
+            {cropEditing ? (
+              <div className="absolute bottom-2.5 inset-x-3 flex justify-center pointer-events-none z-30">
+                <div className="pointer-events-auto max-w-[780px] w-full bg-[#1c1c1c]/96 border border-[#3f3f3f] rounded-md px-3 py-2 shadow-[0_12px_32px_rgba(0,0,0,0.68)] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {ASPECT_PRESETS.map((p) => {
+                        const active = crop.aspectPreset === p.key;
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            onClick={() => handleSelectAspectPreset(p.key)}
+                            className={`px-2 py-0.5 rounded text-[10.5px] font-medium border transition-colors cursor-pointer ${
+                              active
+                                ? "bg-[#2680eb] border-[#4b9cff] text-white"
+                                : "bg-[#262626] hover:bg-[#323232] border-[#3a3a3a] text-[#d4d4d4]"
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        );
+                      })}
 
-              {onReturnToLiveView &&
-                quickPrintJob &&
-                onChangeQuickPrintJob &&
-                onDirectPrintActiveLiveShot && (
-                  <div className="pointer-events-auto">
-                    <LivePrintCluster
-                      size="sm"
-                      printJob={quickPrintJob}
-                      onChangePrintJob={onChangeQuickPrintJob}
-                      busyPrinting={busyQuickPrinting}
-                      onPreviewPrintFile={onPreviewPrintActiveLiveShot}
-                      onOpenLastPrintPreview={onOpenLastPrintPreview}
-                      onStatusToast={onStatusToast}
-                      buttonLabel={
-                        activeLiveShotIndex
-                          ? `Print #${String(activeLiveShotIndex).padStart(
-                              3,
-                              "0"
-                            )}`
-                          : "Print Shot"
-                      }
-                      buttonTitle="Immediately print this captured Live Cam photo with active grade, sharpness & overlays"
-                      onPrint={onDirectPrintActiveLiveShot}
-                    />
+                      <button
+                        type="button"
+                        disabled={
+                          crop.aspectPreset === "free" ||
+                          crop.aspectPreset === "1x1"
+                        }
+                        onClick={handleFlipCropOrientation}
+                        title="Flip aspect orientation (Landscape ↔ Portrait)"
+                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#262626] hover:bg-[#333333] disabled:opacity-40 border border-[#3c3c3c] text-[10.5px] text-[#dcdcdc] cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-3 h-3 text-[#75b8ff]" />
+                        <span>
+                          {crop.aspectLandscape ? "Landscape" : "Portrait"}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {cropIsModified && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeCrop({
+                              ...DEFAULT_CROP_STRAIGHTEN,
+                              aspectLandscape:
+                                loadedImage.origWidth >= loadedImage.origHeight,
+                            })
+                          }
+                          className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#2a2a2a] hover:bg-[#363636] border border-[#3e3e3e] text-[10.5px] text-[#d6d6d6] cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setCropEditing(false)}
+                        className="flex items-center gap-1 px-3 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white font-semibold text-[11px] cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Apply</span>
+                      </button>
+                    </div>
                   </div>
-                )}
 
-              <div className="flex items-center gap-1.5 pointer-events-auto">
-                {/* Compact Floating Zoom HUD: - | Fit / 100% / 200% | + | Reset */}
-                <div className="flex items-center rounded bg-[#141414]/92 border border-[#383838] shadow-[0_4px_14px_rgba(0,0,0,0.5)] overflow-hidden">
-                  <button
-                    type="button"
-                    disabled={zoom <= 1.005}
-                    onClick={() => applyZoomAnchoredAt(zoom / 1.35)}
-                    title="Zoom out (wheel down)"
-                    className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
-                  >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (zoom > 1.01) {
-                        resetZoomToFit();
-                      } else {
-                        const target1to1 =
-                          zoom100Ratio > 1.08 ? zoom100Ratio : 2.0;
-                        applyZoomAnchoredAt(target1to1);
+                  {/* Straighten Horizon Slider (-15° to +15° with auto-scale corner guard) */}
+                  <div className="grid grid-cols-[74px_1fr_48px] items-center gap-2">
+                    <span className="text-[10.5px] font-medium text-[#d4d4d4]">
+                      Straighten
+                    </span>
+                    <input
+                      type="range"
+                      min={-15}
+                      max={15}
+                      step={0.1}
+                      value={crop.straightenDeg}
+                      onPointerDown={() => setDraggingStraighten(true)}
+                      onPointerUp={() => setDraggingStraighten(false)}
+                      onPointerCancel={() => setDraggingStraighten(false)}
+                      onChange={(e) =>
+                        onChangeCrop({
+                          ...crop,
+                          straightenDeg: Number(e.target.value),
+                        })
                       }
-                    }}
-                    title="Click or double-click image to toggle Fit ↔ 100% (1:1 pixel sharpness check)"
-                    className="px-1.5 py-0.5 min-w-[40px] text-center font-medium text-[#ebebeb] hover:bg-[#272727] tabular-nums cursor-pointer"
-                  >
-                    {zoomDisplayLabel}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={zoom >= maxZoom - 0.01}
-                    onClick={() => applyZoomAnchoredAt(zoom * 1.35)}
-                    title="Zoom in up to 400% (wheel up)"
-                    className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-                  {zoom > 1.005 && (
-                    <button
-                      type="button"
-                      onClick={resetZoomToFit}
-                      title="Reset zoom & pan to Fit"
-                      className="flex items-center gap-0.5 px-1.5 py-0.5 border-l border-[#333333] text-[10px] text-[#9ecbff] hover:bg-[#272727] cursor-pointer"
-                    >
-                      <RotateCcw className="w-2.5 h-2.5" />
-                      <span>Reset</span>
-                    </button>
-                  )}
+                      onDoubleClick={() =>
+                        onChangeCrop({ ...crop, straightenDeg: 0 })
+                      }
+                      title="Straighten horizon (-15° to +15° with automatic corner scale; double-click for 0°)"
+                      className="cb-slider"
+                    />
+                    <span className="text-[10.5px] text-right font-medium text-[#9ecbff] tabular-nums">
+                      {crop.straightenDeg > 0
+                        ? `+${crop.straightenDeg.toFixed(1)}°`
+                        : `${crop.straightenDeg.toFixed(1)}°`}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Standard Bottom HUD: Before/Split% | Optional Live Cam Direct Print | Floating Zoom HUD + Active Grade */
+              <div className="absolute bottom-2 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none text-[10.5px] z-20">
+                <div className="flex items-center gap-1">
+                  <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#c0c0c0] border border-[#2f2f2f]">
+                    Before
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#cfcfcf] tabular-nums border border-[#2f2f2f] hidden sm:inline-block">
+                    Split {Math.round(splitPos * 100)}%
+                  </span>
                 </div>
 
-                <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#75b8ff] border border-[#2f2f2f] font-medium pointer-events-none hidden sm:inline-block">
-                  {previewLut?.gradeTitle ?? "After"}
-                </span>
+                {onReturnToLiveView &&
+                  quickPrintJob &&
+                  onChangeQuickPrintJob &&
+                  onDirectPrintActiveLiveShot && (
+                    <div className="pointer-events-auto">
+                      <LivePrintCluster
+                        size="sm"
+                        printJob={quickPrintJob}
+                        onChangePrintJob={onChangeQuickPrintJob}
+                        busyPrinting={busyQuickPrinting}
+                        onPreviewPrintFile={onPreviewPrintActiveLiveShot}
+                        onOpenLastPrintPreview={onOpenLastPrintPreview}
+                        onStatusToast={onStatusToast}
+                        buttonLabel={
+                          activeLiveShotIndex
+                            ? `Print #${String(activeLiveShotIndex).padStart(
+                                3,
+                                "0"
+                              )}`
+                            : "Print Shot"
+                        }
+                        buttonTitle="Immediately print this captured Live Cam photo with active grade, crop, sharpness & overlays"
+                        onPrint={onDirectPrintActiveLiveShot}
+                      />
+                    </div>
+                  )}
+
+                <div className="flex items-center gap-1.5 pointer-events-auto">
+                  {/* Compact Floating Zoom HUD: - | Fit / 100% / 200% | + | Reset */}
+                  <div className="flex items-center rounded bg-[#141414]/92 border border-[#383838] shadow-[0_4px_14px_rgba(0,0,0,0.5)] overflow-hidden">
+                    <button
+                      type="button"
+                      disabled={zoom <= 1.005}
+                      onClick={() => applyZoomAnchoredAt(zoom / 1.35)}
+                      title="Zoom out (-)"
+                      className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
+                    >
+                      <Minus className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (zoom > 1.01) {
+                          resetZoomToFit();
+                        } else {
+                          const target1to1 =
+                            zoom100Ratio > 1.08 ? zoom100Ratio : 2.0;
+                          applyZoomAnchoredAt(target1to1);
+                        }
+                      }}
+                      title="Click or double-click image to toggle Fit ↔ 100% (0 to reset)"
+                      className="px-1.5 py-0.5 min-w-[40px] text-center font-medium text-[#ebebeb] hover:bg-[#272727] tabular-nums cursor-pointer"
+                    >
+                      {zoomDisplayLabel}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={zoom >= maxZoom - 0.01}
+                      onClick={() => applyZoomAnchoredAt(zoom * 1.35)}
+                      title="Zoom in (+)"
+                      className="p-1 text-[#d2d2d2] hover:bg-[#272727] disabled:opacity-35 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                    {zoom > 1.005 && (
+                      <button
+                        type="button"
+                        onClick={resetZoomToFit}
+                        title="Reset zoom & pan to Fit (0)"
+                        className="flex items-center gap-0.5 px-1.5 py-0.5 border-l border-[#333333] text-[10px] text-[#9ecbff] hover:bg-[#272727] cursor-pointer"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <span className="px-1.5 py-0.5 rounded bg-[#121212]/88 text-[#75b8ff] border border-[#2f2f2f] font-medium pointer-events-none hidden sm:inline-block">
+                    {previewLut?.gradeTitle ?? "After"}
+                  </span>
+                </div>
               </div>
-            </div>
+            )}
           </>
         )}
       </div>
@@ -922,11 +1582,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
         </div>
       )}
 
-      {/* Collapsible Bottom Workstation Filmstrip (Live Capture Shots & Opened Folder Photos) */}
+      {/* Collapsible Bottom Workstation Filmstrip with Star/Reject Culling Filter Bar */}
       {showBottomStrip && (
         <div className="bg-[#191919] border-t border-[#2f2f2f] shrink-0">
           <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[#b0b0b0]">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
               <button
                 type="button"
                 onClick={onToggleFilmstripCollapsed}
@@ -939,13 +1599,13 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 )}
                 <span className="tabular-nums">
                   {effectiveStripMode === "live"
-                    ? `Live Capture Filmstrip (${liveFilmstrip.length})`
-                    : `${folderName ?? "Folder"} (${folderItems.length})`}
+                    ? `Live Capture (${filteredLiveFilmstrip.length}/${liveFilmstrip.length})`
+                    : `${folderName ?? "Folder"} (${filteredFolderItems.length}/${folderItems.length})`}
                 </span>
               </button>
 
               {hasLiveStrip && hasFolderStrip && (
-                <div className="flex items-center gap-1 ml-1 p-0.5 rounded bg-[#121212] border border-[#303030]">
+                <div className="flex items-center gap-1 p-0.5 rounded bg-[#121212] border border-[#303030]">
                   <button
                     type="button"
                     onClick={() => setFilmstripSource("live")}
@@ -970,15 +1630,35 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                   </button>
                 </div>
               )}
+
+              {/* Compact Culling Filter Bar: All | Rated 3+ | Hide Rejected */}
+              <div className="flex items-center gap-0.5 p-0.5 rounded bg-[#121212] border border-[#303030]">
+                {(
+                  [
+                    ["all", "All"],
+                    ["rated_3_plus", "Rated 3+"],
+                    ["hide_rejected", "Hide Rejected"],
+                  ] as [CullFilterMode, string][]
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onChangeCullFilter(mode)}
+                    className={`px-2 py-0.5 rounded text-[10px] transition-colors cursor-pointer ${
+                      cullFilter === mode
+                        ? "bg-[#2c2c2c] text-white font-medium border border-[#484848]"
+                        : "text-[#9e9e9e] hover:text-[#e2e2e2]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline text-[#9c9c9c]">
-                {effectiveStripMode === "live"
-                  ? liveFilmstrip.length === 0
-                    ? "Waiting for camera shutter..."
-                    : "Click thumbnail to inspect · Printer icon to print"
-                  : "Click any photo or RAW to load onto Center Stage"}
+              <span className="hidden xl:inline text-[#9c9c9c]">
+                Keys: 1–5 Star · X Reject · ←/→ Navigate
               </span>
 
               {effectiveStripMode === "folder" && onClearFolder && (
@@ -1002,18 +1682,28 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
             </div>
           </div>
 
-          {!filmstripCollapsed &&
-            effectiveStripMode === "live" &&
-            liveFilmstrip.length > 0 && (
-              <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
-                {liveFilmstrip.map((shot) => {
+          {!filmstripCollapsed && effectiveStripMode === "live" && (
+            <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
+              {filteredLiveFilmstrip.length === 0 ? (
+                <div className="py-2 text-[10.5px] text-[#969696]">
+                  {liveFilmstrip.length === 0
+                    ? "Waiting for camera shutter..."
+                    : "No shots match the active culling filter."}
+                </div>
+              ) : (
+                filteredLiveFilmstrip.map((shot) => {
                   const selected = activeLiveShotIndex === shot.shotIndex;
+                  const cull = photoCullMap[shot.sourcePath];
+                  const isRejected = Boolean(cull?.rejected);
+                  const rating = cull?.rating ?? 0;
                   return (
                     <div
                       key={`${shot.shotIndex}-${shot.sourcePath}`}
-                      className={`relative group shrink-0 w-[92px] h-[64px] rounded overflow-hidden border bg-[#111111] ${
+                      className={`relative group shrink-0 w-[96px] h-[68px] rounded overflow-hidden border bg-[#111111] ${
                         selected
                           ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                          : isRejected
+                          ? "border-[#5a2629]"
                           : "border-[#363636] hover:border-[#555555]"
                       }`}
                     >
@@ -1026,19 +1716,52 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                         <img
                           src={shot.thumbDataUrl}
                           alt={shot.fileName}
-                          className="w-full h-full object-cover block"
+                          className={`w-full h-full object-cover block transition-opacity ${
+                            isRejected ? "opacity-40 grayscale" : ""
+                          }`}
                         />
                       </button>
 
-                      <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
+                      <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/78 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
                         #{String(shot.shotIndex).padStart(3, "0")}
                       </span>
 
-                      {shot.isRaw && (
+                      {isRejected ? (
+                        <span className="absolute bottom-0.5 left-0.5 px-1 py-0.2 rounded-xs bg-[#4e1d21]/92 text-[#ff9fa4] text-[8px] font-semibold flex items-center gap-0.5 pointer-events-none">
+                          <Ban className="w-2.5 h-2.5" />
+                          <span>REJ</span>
+                        </span>
+                      ) : rating > 0 ? (
+                        <span className="absolute bottom-0.5 left-0.5 px-1 py-0.2 rounded-xs bg-black/82 text-[#ffd17a] text-[8.5px] font-semibold tabular-nums flex items-center gap-0.5 pointer-events-none">
+                          <Star className="w-2.5 h-2.5 fill-[#ffd17a]" />
+                          <span>{rating}</span>
+                        </span>
+                      ) : shot.isRaw ? (
                         <span className="absolute bottom-0.5 left-0.5 px-1 rounded-xs bg-[#e68619] text-[#141414] text-[8px] font-bold pointer-events-none">
                           RAW
                         </span>
-                      )}
+                      ) : null}
+
+                      {/* Hover Quick-Reject Button */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTogglePhotoRejected(shot.sourcePath);
+                        }}
+                        title={
+                          isRejected
+                            ? "Unreject photo (X)"
+                            : "Reject photo (X)"
+                        }
+                        className={`absolute top-0.5 right-6 p-1 rounded transition-opacity cursor-pointer ${
+                          isRejected
+                            ? "bg-[#6e2429] text-white opacity-100"
+                            : "bg-black/78 text-[#cccccc] hover:bg-[#5c2327] hover:text-white opacity-0 group-hover:opacity-100"
+                        }`}
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
 
                       {shot.status === "saved" ? (
                         <span
@@ -1078,53 +1801,111 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                       </button>
                     </div>
                   );
-                })}
-              </div>
-            )}
+                })
+              )}
+            </div>
+          )}
 
-          {!filmstripCollapsed &&
-            effectiveStripMode === "folder" &&
-            folderItems.length > 0 && (
-              <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
-                {folderItems.map((item) => {
+          {!filmstripCollapsed && effectiveStripMode === "folder" && (
+            <div className="px-3 pb-2 flex items-center gap-1.5 overflow-x-auto">
+              {filteredFolderItems.length === 0 ? (
+                <div className="py-2 text-[10.5px] text-[#969696]">
+                  No folder photos match the active culling filter.
+                </div>
+              ) : (
+                filteredFolderItems.map((item) => {
                   const selected = activeSourcePath === item.path;
                   const thumb = folderThumbs[item.path];
+                  const cull = photoCullMap[item.path];
+                  const isRejected = Boolean(cull?.rejected);
+                  const rating = cull?.rating ?? 0;
                   return (
-                    <button
+                    <div
                       key={item.path}
-                      type="button"
-                      onClick={() => onSelectFolderItem?.(item.path)}
-                      title={item.fileName}
-                      className={`relative shrink-0 w-[92px] h-[64px] rounded overflow-hidden border bg-[#111111] text-left cursor-pointer ${
+                      className={`relative group shrink-0 w-[96px] h-[68px] rounded overflow-hidden border bg-[#111111] ${
                         selected
                           ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                          : isRejected
+                          ? "border-[#5a2629]"
                           : "border-[#363636] hover:border-[#585858]"
                       }`}
                     >
-                      {thumb ? (
-                        <img
-                          src={thumb}
-                          alt={item.fileName}
-                          className="w-full h-full object-cover block"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center px-1 text-[9.5px] text-[#8f8f8f] truncate">
-                          {item.fileName}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSelectFolderItem?.(item.path)}
+                        title={item.fileName}
+                        className="w-full h-full block text-left cursor-pointer"
+                      >
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={item.fileName}
+                            className={`w-full h-full object-cover block transition-opacity ${
+                              isRejected ? "opacity-40 grayscale" : ""
+                            }`}
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center px-1 text-[9.5px] text-[#8f8f8f] truncate">
+                            {item.fileName}
+                          </div>
+                        )}
+                      </button>
+
                       {item.isRaw && (
                         <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-[#e68619] text-[#141414] text-[8px] font-bold pointer-events-none">
                           RAW
                         </span>
                       )}
-                      <span className="absolute inset-x-0 bottom-0 px-1 py-0.5 bg-black/72 text-[8.5px] text-[#e2e2e2] truncate pointer-events-none">
-                        {item.fileName}
+
+                      {/* Hover Quick Star / Reject controls */}
+                      <div className="absolute top-0.5 right-0.5 flex items-center gap-0.5">
+                        {rating > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSetPhotoRating(
+                                item.path,
+                                rating >= 5 ? 0 : rating + 1
+                              );
+                            }}
+                            title={`Rated ${rating}/5 (click to cycle or press 1–5)`}
+                            className="px-1 py-0.5 rounded bg-black/82 text-[#ffd17a] text-[8px] font-semibold tabular-nums flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Star className="w-2.5 h-2.5 fill-[#ffd17a]" />
+                            <span>{rating}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTogglePhotoRejected(item.path);
+                          }}
+                          title={
+                            isRejected
+                              ? "Unreject photo (X)"
+                              : "Reject photo (X)"
+                          }
+                          className={`p-1 rounded transition-opacity cursor-pointer ${
+                            isRejected
+                              ? "bg-[#6e2429] text-white opacity-100"
+                              : "bg-black/78 text-[#cccccc] hover:bg-[#5c2327] hover:text-white opacity-0 group-hover:opacity-100"
+                          }`}
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+
+                      <span className="absolute inset-x-0 bottom-0 px-1 py-0.5 bg-black/75 text-[8.5px] text-[#e2e2e2] truncate pointer-events-none">
+                        {isRejected ? `[X] ${item.fileName}` : item.fileName}
                       </span>
-                    </button>
+                    </div>
                   );
-                })}
-              </div>
-            )}
+                })
+              )}
+            </div>
+          )}
         </div>
       )}
     </section>

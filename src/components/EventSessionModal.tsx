@@ -4,6 +4,7 @@ import { chromaApi } from "../lib/tauriClient";
 import type {
   AdaptiveStyle,
   CreateEventSessionRequest,
+  CustomLutMeta,
   EventGradePreset,
   FineTuneParams,
   OverlayPresetMeta,
@@ -20,6 +21,7 @@ interface EventSessionModalProps {
   defaultQrUrlTemplate: string;
   defaultPrinter: string;
   savedLooks: SavedLookMeta[];
+  customLuts?: CustomLutMeta[];
   overlayPresets: OverlayPresetMeta[];
   onCreate: (req: CreateEventSessionRequest) => Promise<void>;
   onClose: () => void;
@@ -49,6 +51,7 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
   defaultQrUrlTemplate,
   defaultPrinter,
   savedLooks,
+  customLuts = [],
   overlayPresets,
   onCreate,
   onClose,
@@ -97,6 +100,8 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
   const gradeSelectValue =
     gradePreset.mode === "adaptive"
       ? `adaptive:${gradePreset.style}`
+      : gradePreset.mode === "custom_lut"
+      ? `custom_lut:${gradePreset.lutId}`
       : `reference:${gradePreset.savedLookId ?? ""}`;
 
   const handleGradeSelectChange = (val: string) => {
@@ -107,6 +112,14 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
         style,
         skinProtection:
           gradePreset.mode === "adaptive" ? gradePreset.skinProtection : 70,
+      });
+    } else if (val.startsWith("custom_lut:")) {
+      const lutId = val.replace("custom_lut:", "");
+      setGradePreset({
+        mode: "custom_lut",
+        lutId,
+        skinProtection:
+          gradePreset.mode === "custom_lut" ? gradePreset.skinProtection : 25,
       });
     } else if (val.startsWith("reference:")) {
       const lookId = val.replace("reference:", "") || null;
@@ -298,6 +311,15 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
                     {savedLooks.map((look) => (
                       <option key={look.id} value={`reference:${look.id}`}>
                         {look.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {customLuts.length > 0 && (
+                  <optgroup label="Imported .cube 3D LUTs">
+                    {customLuts.map((lut) => (
+                      <option key={lut.id} value={`custom_lut:${lut.id}`}>
+                        {lut.name} ({lut.originalSize}³)
                       </option>
                     ))}
                   </optgroup>

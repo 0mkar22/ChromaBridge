@@ -13,19 +13,27 @@ use crate::color_engine::adaptive::{
     AdaptiveStyle, AiVisionRefinement,
 };
 use crate::color_engine::analyzer::{analyze_image, ImageDiagnostics, PaletteSwatch};
+use crate::color_engine::crop::{apply_crop_and_straighten_f32, CropStraightenParams};
 use crate::color_engine::live_smoother::{classify_scene_lighting, describe_exposure_status};
 use crate::color_engine::lut::Lut3D;
+use crate::color_engine::lut_parser::resample_lut_with_skin_protection;
 use crate::color_engine::raw_decoder::{extract_fast_preview_rgb8, is_raw_path};
 use crate::color_engine::reference_match::{
     compute_reference_stats, generate_reference_match_base_lut, ReferenceStats,
 };
 use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
+use crate::color_engine::skin_smooth::apply_skin_smoothing_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::overlay_engine::{
     composite_overlays_post_lut, delete_event_overlay_preset, encode_rgba_png_data_url,
     inspect_overlay_png_preview, interpolate_qr_url, list_event_overlay_presets,
     load_event_overlay_preset, render_crisp_qr_card, save_event_overlay_preset,
     OverlayAssetPreview, OverlayConfig, OverlayPresetMeta, PreparedOverlayCache, QrPreviewPayload,
+};
+use crate::preset_manager::{
+    delete_custom_lut_in_dir, delete_custom_preset_in_dir, import_custom_lut_in_dir,
+    list_custom_luts_in_dir, list_custom_presets_in_dir, resolve_custom_lut_cached,
+    save_custom_preset_in_dir, CustomLutMeta, CustomPreset,
 };
 use crate::print_manager::{
     compute_cover_crop_rect, flatten_rgba8_to_opaque_white_rgb8, list_system_printers,
@@ -36,7 +44,7 @@ use crate::print_manager::{
 };
 use crate::session_manager::{
     create_session_in_dir, delete_session_in_dir, list_sessions_in_dir, load_session_in_dir,
-    update_session_in_dir, CreateEventSessionRequest, EventSession,
+    update_session_in_dir, CreateEventSessionRequest, EventGradePreset, EventSession,
 };
 use crate::state::{
     saved_looks_dir, temp_print_dir, AppSettings, AppState, CachedReference, CachedTargetImage,
@@ -96,6 +104,12 @@ pub enum GradeSpec {
     Reference {
         color_match: f32,
         tone_match: f32,
+        skin_protection: f32,
+    },
+    #[serde(rename_all = "camelCase")]
+    CustomLut {
+        lut_id: String,
+        #[serde(default)]
         skin_protection: f32,
     },
 }
@@ -195,8 +209,26 @@ fn store_loaded_target(
 fn build_base_lut_for_active(
     size: usize,
     grade: &GradeSpec,
+    app: &AppHandle,
     state: &AppState,
 ) -> Result<(Lut3D, String), String> {
+    if let GradeSpec::CustomLut {
+        lut_id,
+        skin_protection,
+    } = grade
+    {
+        if lut_id.trim().is_empty() {
+            return Ok((Lut3D::identity(size), "Custom LUT".to_string()));
+        }
+        let app_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+        let (name, lut_arc) = resolve_custom_lut_cached(lut_id, &app_dir, state)?;
+        let resampled = resample_lut_with_skin_protection(&lut_arc, size, *skin_protection);
+        return Ok((resampled, name));
+    }
+
     let active_guard = state
         .active_image
         .lock()
@@ -244,6 +276,7 @@ fn build_base_lut_for_active(
             );
             Ok((lut, format!("Ref - {}", active_ref.name)))
         }
+        GradeSpec::CustomLut { .. } => unreachable!(),
     }
 }
 
@@ -561,9 +594,10 @@ fn load_saved_look_record(id: &str, app: &AppHandle) -> Result<SavedLookRecord, 
 #[tauri::command]
 pub async fn compute_preview_lut(
     grade: GradeSpec,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PreviewLutPayload, String> {
-    let (lut, title) = build_base_lut_for_active(17, &grade, &state)?;
+    let (lut, title) = build_base_lut_for_active(17, &grade, &app, &state)?;
     Ok(PreviewLutPayload {
         size: lut.size,
         data: lut.to_flat_f32(),
@@ -576,9 +610,10 @@ pub async fn export_cube_lut(
     grade: GradeSpec,
     fine_tune: FineTuneParams,
     dest_path: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (base_lut, title) = build_base_lut_for_active(33, &grade, &state)?;
+    let (base_lut, title) = build_base_lut_for_active(33, &grade, &app, &state)?;
     let baked = base_lut.bake_with_fine_tune(&fine_tune, true);
     let cube_str = baked.to_cube_string(&format!("ChromaBridge - {title}"));
     let out_path = PathBuf::from(dest_path.trim());
@@ -663,9 +698,9 @@ pub async fn start_batch_grade(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BatchSummary, String> {
-    // Resolve reference stats if ReferenceMatch strategy is chosen
+    // Resolve reference stats or custom .cube LUT once across the worker pool
     let ref_stats: Option<Arc<ReferenceStats>> = match &job.strategy {
-        BatchStrategy::AdaptivePerImage { .. } => None,
+        BatchStrategy::AdaptivePerImage { .. } | BatchStrategy::CustomLut { .. } => None,
         BatchStrategy::ReferenceMatch { saved_look_id, .. } => {
             if let Some(look_id) = saved_look_id.as_ref().filter(|s| !s.trim().is_empty()) {
                 let rec = load_saved_look_record(look_id, &app)?;
@@ -678,6 +713,18 @@ pub async fn start_batch_grade(
                 guard.as_ref().map(|r| Arc::clone(&r.stats))
             }
         }
+    };
+
+    let custom_lut: Option<Arc<Lut3D>> = match &job.strategy {
+        BatchStrategy::CustomLut { lut_id, .. } => {
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+            let (_, lut_arc) = resolve_custom_lut_cached(lut_id, &app_dir, &state)?;
+            Some(lut_arc)
+        }
+        _ => None,
     };
 
     let raw_concurrency = state
@@ -696,6 +743,7 @@ pub async fn start_batch_grade(
         execute_batch_job(
             &job,
             ref_stats,
+            custom_lut,
             raw_concurrency,
             cancel_flag,
             move |progress| {
@@ -750,9 +798,11 @@ pub async fn export_standalone_graded_image(
     grade: GradeSpec,
     fine_tune: FineTuneParams,
     overlay: Option<OverlayConfig>,
+    crop: Option<CropStraightenParams>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (base_lut, _) = build_base_lut_for_active(33, &grade, &state)?;
+    let (base_lut, _) = build_base_lut_for_active(33, &grade, &app, &state)?;
     let full_lut = base_lut.bake_with_fine_tune(&fine_tune, true);
 
     let (fallback_proxy, label_name) = {
@@ -781,7 +831,12 @@ pub async fn export_standalone_graded_image(
             fallback_proxy.ok_or_else(|| "No active image loaded to export.".to_string())?
         };
 
+        if let Some(crop_cfg) = crop.as_ref().filter(|c| !c.is_identity()) {
+            img = apply_crop_and_straighten_f32(&img, crop_cfg);
+        }
+
         full_lut.apply_in_place_f32(&mut img);
+        apply_skin_smoothing_f32(&mut img, fine_tune.skin_smoothing, fine_tune.intensity);
         apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
         let ext = out
             .extension()
@@ -999,6 +1054,7 @@ pub struct SaveLivePhotoResult {
 #[tauri::command]
 pub async fn save_live_photo(
     request: SaveLivePhotoRequest,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SaveLivePhotoResult, String> {
     let ref_stats = state
@@ -1006,6 +1062,16 @@ pub async fn save_live_photo(
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.stats)));
+
+    let custom_lut = match &request.settings.grade {
+        GradeSpec::CustomLut { lut_id, .. } => app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| resolve_custom_lut_cached(lut_id, &dir, &state).ok())
+            .map(|(_, l)| l),
+        _ => None,
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         let src = PathBuf::from(request.source_path.trim());
@@ -1018,6 +1084,7 @@ pub async fn save_live_photo(
             request.shot_index,
             &request.settings,
             ref_stats.as_deref(),
+            custom_lut.as_deref(),
             &cache,
             None,
         )?;
@@ -1156,6 +1223,8 @@ pub struct PrintImageRequest {
     pub grade: GradeSpec,
     pub fine_tune: FineTuneParams,
     pub overlay: Option<OverlayConfig>,
+    #[serde(default)]
+    pub crop: Option<CropStraightenParams>,
     pub print_job: PrintJobConfig,
     #[serde(default)]
     pub rotation_deg: Option<u16>,
@@ -1167,6 +1236,7 @@ pub struct PrintImageRequest {
 /// to `<temp_print_dir>/cb_last_print_ready.jpg` and records it in `state.last_print_file`.
 async fn build_verified_print_ready_file(
     request: &PrintImageRequest,
+    app: &AppHandle,
     state: &State<'_, AppState>,
 ) -> Result<PathBuf, String> {
     let (fallback_proxy, active_src_path, label_name) = {
@@ -1227,9 +1297,18 @@ async fn build_verified_print_ready_file(
     }
 
     let prebuilt_active_lut = if matches_active_target {
-        Some(build_base_lut_for_active(33, &request.grade, state)?.0)
+        Some(build_base_lut_for_active(33, &request.grade, app, state)?.0)
     } else {
         None
+    };
+    let custom_lut_fallback = match (&prebuilt_active_lut, &request.grade) {
+        (None, GradeSpec::CustomLut { lut_id, .. }) => app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| resolve_custom_lut_cached(lut_id, &dir, state).ok())
+            .map(|(_, l)| l),
+        _ => None,
     };
     let ai_ref = state.ai_refinement.lock().ok().and_then(|g| g.clone());
     let active_ref_stats = state
@@ -1241,6 +1320,7 @@ async fn build_verified_print_ready_file(
     let grade_clone = request.grade.clone();
     let fine_tune = request.fine_tune.clone();
     let ov_opt = request.overlay.clone();
+    let crop_opt = request.crop.clone();
     let fit_mode = request.print_job.fit_mode;
     let paper_size: PaperSizePreset = request.print_job.paper_size;
     let orientation: PrintOrientation = request.print_job.orientation;
@@ -1266,6 +1346,10 @@ async fn build_verified_print_ready_file(
 
         if !has_exif_rot && rotation_deg != 0 {
             img = img.rotate_cw(rotation_deg);
+        }
+
+        if let Some(crop_cfg) = crop_opt.as_ref().filter(|c| !c.is_identity()) {
+            img = apply_crop_and_straighten_f32(&img, crop_cfg);
         }
 
         let base_lut = match prebuilt_active_lut {
@@ -1303,15 +1387,25 @@ async fn build_verified_print_ready_file(
                         Lut3D::identity(33)
                     }
                 }
+                GradeSpec::CustomLut {
+                    skin_protection, ..
+                } => {
+                    if let Some(c_lut) = custom_lut_fallback.as_ref() {
+                        resample_lut_with_skin_protection(c_lut, 33, *skin_protection)
+                    } else {
+                        Lut3D::identity(33)
+                    }
+                }
             },
         };
 
         // 1:1 WebGL2 shader execution order:
         // (1) 33^3 Base LUT trilinear sample + per-pixel `apply_fine_tune_rgb`
-        // (2) Post-LUT spatial Luminance Unsharp Mask
+        // (2) Post-LUT Skin-Masked Bilateral Surface Smoothing + spatial Luminance Unsharp Mask
         // (3) Aspect-preserving center-crop ("cover") for Fill / Borderless before Frame/Logo/QR
         // (4) Post-LUT PNG Frame -> Logo -> Crisp Integer QR -> Opaque White 24bpp sRGB + sRGB ICC Profile
         base_lut.apply_with_fine_tune_in_place_f32(&mut img, &fine_tune);
+        apply_skin_smoothing_f32(&mut img, fine_tune.skin_smoothing, fine_tune.intensity);
         apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
 
         if fit_mode == PrintFitMode::FillBorderless {
@@ -1440,7 +1534,7 @@ pub async fn print_image(
 ) -> Result<PrintExecutionReport, String> {
     persist_printer_selection_settings(&request.print_job, &app, &state);
 
-    let ready_path = build_verified_print_ready_file(&request, &state).await?;
+    let ready_path = build_verified_print_ready_file(&request, &app, &state).await?;
     let job_cfg = request.print_job.clone();
 
     tauri::async_runtime::spawn_blocking(move || print_ready_spool_file(&ready_path, &job_cfg))
@@ -1453,9 +1547,10 @@ pub async fn print_image(
 #[tauri::command]
 pub async fn generate_print_preview(
     request: PrintImageRequest,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PrintPreviewPayload, String> {
-    let ready_path = build_verified_print_ready_file(&request, &state).await?;
+    let ready_path = build_verified_print_ready_file(&request, &app, &state).await?;
     let job_cfg = request.print_job.clone();
     tauri::async_runtime::spawn_blocking(move || {
         build_print_preview_payload_from_ready_file(&ready_path, &job_cfg)
@@ -1543,6 +1638,7 @@ pub async fn analyze_live_frame(
     bytes_base64: String,
     grade: GradeSpec,
     reset_smoothing: Option<bool>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LiveSceneAnalysisPayload, String> {
     let clean_b64 = bytes_base64
@@ -1557,6 +1653,14 @@ pub async fn analyze_live_frame(
 
     let ai_ref = state.ai_refinement.lock().ok().and_then(|g| g.clone());
     let active_ref = state.active_reference.lock().ok().and_then(|g| g.clone());
+    let custom_lut_opt = match &grade {
+        GradeSpec::CustomLut { lut_id, .. } => app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| resolve_custom_lut_cached(lut_id, &dir, &state).ok()),
+        _ => None,
+    };
     let ai_ref_for_proposals = ai_ref.clone();
 
     let (probe_f32, orig_w, orig_h, raw_diag, target_stats, raw_lut, grade_title, grade_key) =
@@ -1614,6 +1718,25 @@ pub async fn analyze_live_frame(
                             Lut3D::identity(17),
                             "Reference Match".to_string(),
                             "ref:none".to_string(),
+                        )
+                    }
+                }
+                GradeSpec::CustomLut {
+                    lut_id,
+                    skin_protection,
+                } => {
+                    if let Some((name, lut_arc)) = custom_lut_opt.as_ref() {
+                        let l = resample_lut_with_skin_protection(lut_arc, 17, *skin_protection);
+                        (
+                            l,
+                            name.clone(),
+                            format!("custom:{lut_id}:{:.0}", skin_protection),
+                        )
+                    } else {
+                        (
+                            Lut3D::identity(17),
+                            "Custom LUT".to_string(),
+                            "custom:none".to_string(),
                         )
                     }
                 }
@@ -1738,6 +1861,7 @@ pub struct SnapshotCaptureResult {
 #[tauri::command]
 pub async fn process_camera_snapshot(
     request: SnapshotCaptureRequest,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SnapshotCaptureResult, String> {
     let clean_b64 = request
@@ -1838,6 +1962,15 @@ pub async fn process_camera_snapshot(
     let mut settings = request.settings;
     // `CameraFeedView` already rotates the `<video>` frame onto the snapshot buffer before IPC; prevent double rotation
     settings.manual_rotation_deg = 0;
+    let custom_lut = match &settings.grade {
+        GradeSpec::CustomLut { lut_id, .. } => app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| resolve_custom_lut_cached(lut_id, &dir, &state).ok())
+            .map(|(_, l)| l),
+        _ => None,
+    };
     let shot_idx = request.shot_index.max(1);
     let should_persist_output = (request.auto_save || explicit_print.is_some()) && out_dir_opt.is_some();
     let target_dir = out_dir_opt
@@ -1861,6 +1994,7 @@ pub async fn process_camera_snapshot(
                 shot_idx,
                 &settings,
                 ref_stats.as_deref(),
+                custom_lut.as_deref(),
                 &cache,
                 Some(full_f32),
             )?;
@@ -2152,4 +2286,87 @@ pub async fn delete_event_session(
         }
     }
     Ok(())
+}
+
+// --- Feature 6: Imported .cube 3D LUTs & Custom Preset Library ("My Presets") ---
+
+#[tauri::command]
+pub async fn import_custom_cube_lut(
+    path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CustomLutMeta, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    let src_path = PathBuf::from(path.trim());
+    let (meta, lut_33) = tauri::async_runtime::spawn_blocking(move || {
+        import_custom_lut_in_dir(&app_dir, &src_path)
+    })
+    .await
+    .map_err(|e| format!("LUT import task join error: {e}"))??;
+
+    if let Ok(mut guard) = state.custom_luts.lock() {
+        guard.insert(meta.id.clone(), (meta.name.clone(), Arc::new(lut_33)));
+    }
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn list_custom_cube_luts(app: AppHandle) -> Result<Vec<CustomLutMeta>, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    list_custom_luts_in_dir(&app_dir)
+}
+
+#[tauri::command]
+pub async fn delete_custom_cube_lut(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    delete_custom_lut_in_dir(&app_dir, &id)?;
+    if let Ok(mut guard) = state.custom_luts.lock() {
+        guard.remove(id.trim());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_custom_presets(app: AppHandle) -> Result<Vec<CustomPreset>, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    list_custom_presets_in_dir(&app_dir)
+}
+
+#[tauri::command]
+pub async fn save_custom_preset(
+    name: String,
+    grade: EventGradePreset,
+    fine_tune: FineTuneParams,
+    app: AppHandle,
+) -> Result<CustomPreset, String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    save_custom_preset_in_dir(&app_dir, &name, grade, fine_tune)
+}
+
+#[tauri::command]
+pub async fn delete_custom_preset(id: String, app: AppHandle) -> Result<(), String> {
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?;
+    delete_custom_preset_in_dir(&app_dir, &id)
 }

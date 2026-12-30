@@ -15,6 +15,8 @@ import type {
   BatchProgressEvent,
   BatchScanResult,
   BatchSummary,
+  CustomLutMeta,
+  CustomPreset,
   FineTuneParams,
   FormatFilter,
   OverlayConfig,
@@ -32,6 +34,12 @@ interface BatchTabProps {
   refToneMatch: number;
   refSkinProtection: number;
   savedLooks: SavedLookMeta[];
+  customLuts: CustomLutMeta[];
+  selectedCustomLutId: string | null;
+  customPresets: CustomPreset[];
+  activePresetId: string | null;
+  onApplyCustomPreset: (preset: CustomPreset) => void;
+  onImportCustomLut: () => void;
   overlayConfig: OverlayConfig;
   onOpenOverlayDrawer: () => void;
   onSpotCheckFile: (path: string) => void;
@@ -48,6 +56,12 @@ export const BatchTab: React.FC<BatchTabProps> = ({
   refToneMatch,
   refSkinProtection,
   savedLooks,
+  customLuts,
+  selectedCustomLutId,
+  customPresets,
+  activePresetId,
+  onApplyCustomPreset,
+  onImportCustomLut,
   overlayConfig,
   onOpenOverlayDrawer,
   onSpotCheckFile,
@@ -64,11 +78,14 @@ export const BatchTab: React.FC<BatchTabProps> = ({
   const [spotCheckedPath, setSpotCheckedPath] = useState<string | null>(null);
 
   const [strategyMode, setStrategyMode] = useState<
-    "adaptive_per_image" | "reference_match"
+    "adaptive_per_image" | "reference_match" | "custom_lut"
   >("adaptive_per_image");
   const [batchAdaptiveStyle, setBatchAdaptiveStyle] =
     useState<AdaptiveStyle>(activeAdaptiveStyle);
   const [selectedLookId, setSelectedLookId] = useState<string>("");
+  const [batchLutId, setBatchLutId] = useState<string>(
+    selectedCustomLutId ?? ""
+  );
 
   const [exportFormat, setExportFormat] =
     useState<BatchExportFormat>("keep_original");
@@ -79,10 +96,18 @@ export const BatchTab: React.FC<BatchTabProps> = ({
   const [summary, setSummary] = useState<BatchSummary | null>(null);
   const [showSkipped, setShowSkipped] = useState<boolean>(false);
 
-  // Keep batch adaptive style synced when user switches adaptive cards
+  // Keep batch adaptive style & custom LUT synced when user switches looks or presets
   useEffect(() => {
     setBatchAdaptiveStyle(activeAdaptiveStyle);
   }, [activeAdaptiveStyle]);
+
+  useEffect(() => {
+    if (selectedCustomLutId) {
+      setBatchLutId(selectedCustomLutId);
+    } else if (!batchLutId && customLuts.length > 0) {
+      setBatchLutId(customLuts[0].id);
+    }
+  }, [selectedCustomLutId, customLuts]);
 
   // Sync external folder opened from Top Bar "Open Folder" action
   useEffect(() => {
@@ -200,6 +225,12 @@ export const BatchTab: React.FC<BatchTabProps> = ({
       return;
     }
 
+    const effectiveLutId = batchLutId || customLuts[0]?.id || "";
+    if (strategyMode === "custom_lut" && !effectiveLutId) {
+      onStatusToast("Import or select a .cube 3D LUT first.", true);
+      return;
+    }
+
     setRunning(true);
     setSummary(null);
     setShowSkipped(false);
@@ -223,6 +254,12 @@ export const BatchTab: React.FC<BatchTabProps> = ({
             ? {
                 mode: "adaptive_per_image",
                 style: batchAdaptiveStyle,
+                skinProtection: adaptiveSkinProtection,
+              }
+            : strategyMode === "custom_lut"
+            ? {
+                mode: "custom_lut",
+                lutId: effectiveLutId,
                 skinProtection: adaptiveSkinProtection,
               }
             : {
@@ -396,30 +433,79 @@ export const BatchTab: React.FC<BatchTabProps> = ({
 
       {/* Batch Strategy & Export Format */}
       <div className="bg-[#232323] border border-[#323232] rounded p-2 space-y-2">
-        <div className="grid grid-cols-2 gap-1 bg-[#181818] p-0.5 rounded border border-[#2f2f2f]">
+        {customPresets.length > 0 && (
+          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#2f2f2f]">
+            <span className="text-[11px] text-[#dcdcdc] font-medium">
+              My Preset
+            </span>
+            <select
+              disabled={running}
+              value={activePresetId ?? ""}
+              onChange={(e) => {
+                const found = customPresets.find(
+                  (p) => p.id === e.target.value
+                );
+                if (!found) return;
+                onApplyCustomPreset(found);
+                if (found.grade.mode === "adaptive") {
+                  setStrategyMode("adaptive_per_image");
+                  setBatchAdaptiveStyle(found.grade.style);
+                } else if (found.grade.mode === "custom_lut") {
+                  setStrategyMode("custom_lut");
+                  setBatchLutId(found.grade.lutId);
+                } else {
+                  setStrategyMode("reference_match");
+                  setSelectedLookId(found.grade.savedLookId ?? "");
+                }
+              }}
+              className="max-w-[195px] px-2 py-1 rounded bg-[#181818] border border-[#383838] text-[10.5px] text-[#ebebeb]"
+            >
+              <option value="">Apply Saved Preset...</option>
+              {customPresets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="grid grid-cols-3 gap-1 bg-[#181818] p-0.5 rounded border border-[#2f2f2f]">
           <button
             type="button"
             disabled={running}
             onClick={() => setStrategyMode("adaptive_per_image")}
-            className={`py-1 rounded text-[10.5px] cursor-pointer ${
+            className={`py-1 rounded text-[10px] cursor-pointer ${
               strategyMode === "adaptive_per_image"
                 ? "bg-[#2e2e2e] text-white font-medium border border-[#454545]"
                 : "text-[#a6a6a6]"
             }`}
           >
-            Per-Photo Adaptive
+            Adaptive
           </button>
           <button
             type="button"
             disabled={running}
             onClick={() => setStrategyMode("reference_match")}
-            className={`py-1 rounded text-[10.5px] cursor-pointer ${
+            className={`py-1 rounded text-[10px] cursor-pointer ${
               strategyMode === "reference_match"
                 ? "bg-[#2e2e2e] text-white font-medium border border-[#454545]"
                 : "text-[#a6a6a6]"
             }`}
           >
-            Unified Ref Match
+            Ref Match
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={() => setStrategyMode("custom_lut")}
+            className={`py-1 rounded text-[10px] cursor-pointer ${
+              strategyMode === "custom_lut"
+                ? "bg-[#2e2e2e] text-white font-medium border border-[#454545]"
+                : "text-[#a6a6a6]"
+            }`}
+          >
+            .cube LUT
           </button>
         </div>
 
@@ -441,6 +527,36 @@ export const BatchTab: React.FC<BatchTabProps> = ({
               <option value="film_emulation">Film Emulation</option>
               <option value="moody_editorial">Moody / Editorial</option>
             </select>
+          </div>
+        ) : strategyMode === "custom_lut" ? (
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[11px] text-[#c8c8c8]">3D LUT</span>
+            <div className="flex items-center gap-1 min-w-0">
+              <select
+                disabled={running}
+                value={batchLutId || customLuts[0]?.id || ""}
+                onChange={(e) => setBatchLutId(e.target.value)}
+                className="max-w-[148px] px-2 py-1 rounded bg-[#181818] border border-[#383838] text-[10.5px] text-[#e5e5e5]"
+              >
+                {customLuts.length === 0 ? (
+                  <option value="">No .cube imported</option>
+                ) : (
+                  customLuts.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} ({l.originalSize}³)
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                type="button"
+                disabled={running}
+                onClick={onImportCustomLut}
+                className="px-2 py-1 rounded bg-[#2c2c2c] hover:bg-[#383838] border border-[#424242] text-[10px] text-[#e5e5e5] shrink-0 cursor-pointer"
+              >
+                Import
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex items-center justify-between gap-2">

@@ -17,6 +17,10 @@ import type {
   CameraPhotoSavedEvent,
   ConnectTetherRequest,
   CreateEventSessionRequest,
+  CropStraightenParams,
+  CustomLutMeta,
+  CustomPreset,
+  EventGradePreset,
   EventSession,
   FineTuneParams,
   FormatFilter,
@@ -100,7 +104,8 @@ export const chromaApi = {
     destPath: string,
     grade: GradeSpec,
     fineTune: FineTuneParams,
-    overlay?: OverlayConfig | null
+    overlay?: OverlayConfig | null,
+    crop?: CropStraightenParams | null
   ) =>
     invoke<string>("export_standalone_graded_image", {
       sourcePath,
@@ -108,6 +113,7 @@ export const chromaApi = {
       grade,
       fineTune,
       overlay: overlay ?? null,
+      crop: crop ?? null,
     }),
 
   refineAiVision: () =>
@@ -334,6 +340,7 @@ export const chromaApi = {
     grade: GradeSpec;
     fineTune: FineTuneParams;
     overlay?: OverlayConfig | null;
+    crop?: CropStraightenParams | null;
     printJob: PrintJobConfig;
     rotationDeg?: number;
     shotIndex?: number;
@@ -345,6 +352,7 @@ export const chromaApi = {
         grade: params.grade,
         fineTune: params.fineTune,
         overlay: params.overlay ?? null,
+        crop: params.crop ?? null,
         printJob: params.printJob,
         rotationDeg: params.rotationDeg ?? 0,
         shotIndex: params.shotIndex ?? 1,
@@ -357,6 +365,7 @@ export const chromaApi = {
     grade: GradeSpec;
     fineTune: FineTuneParams;
     overlay?: OverlayConfig | null;
+    crop?: CropStraightenParams | null;
     printJob: PrintJobConfig;
     rotationDeg?: number;
     shotIndex?: number;
@@ -368,6 +377,7 @@ export const chromaApi = {
         grade: params.grade,
         fineTune: params.fineTune,
         overlay: params.overlay ?? null,
+        crop: params.crop ?? null,
         printJob: params.printJob,
         rotationDeg: params.rotationDeg ?? 0,
         shotIndex: params.shotIndex ?? 1,
@@ -401,6 +411,43 @@ export const chromaApi = {
 
   deleteEventSession: (id: string) =>
     invoke<void>("delete_event_session", { id }),
+
+  // --- Feature 6: Imported .cube 3D LUTs & Custom Preset Library ---
+
+  importCustomCubeLut: (path: string) =>
+    invoke<CustomLutMeta>("import_custom_cube_lut", { path }),
+
+  listCustomCubeLuts: () =>
+    invoke<CustomLutMeta[]>("list_custom_cube_luts"),
+
+  deleteCustomCubeLut: (id: string) =>
+    invoke<void>("delete_custom_cube_lut", { id }),
+
+  pickCubeFile: async (title: string): Promise<string | null> => {
+    const selected = await open({
+      title,
+      multiple: false,
+      directory: false,
+      filters: [{ name: "3D LUT (.cube)", extensions: ["cube"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  listCustomPresets: () => invoke<CustomPreset[]>("list_custom_presets"),
+
+  saveCustomPreset: (
+    name: string,
+    grade: EventGradePreset,
+    fineTune: FineTuneParams
+  ) =>
+    invoke<CustomPreset>("save_custom_preset", {
+      name,
+      grade,
+      fineTune,
+    }),
+
+  deleteCustomPreset: (id: string) =>
+    invoke<void>("delete_custom_preset", { id }),
 
   // --- Shared Dialog & Drag-Drop Helpers ---
 

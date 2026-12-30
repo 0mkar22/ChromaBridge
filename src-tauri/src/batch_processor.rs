@@ -1,5 +1,7 @@
 use crate::color_engine::adaptive::{generate_adaptive_base_lut, AdaptiveStyle};
 use crate::color_engine::analyzer::analyze_image;
+use crate::color_engine::lut::Lut3D;
+use crate::color_engine::lut_parser::resample_lut_with_skin_protection;
 use crate::color_engine::raw_decoder::{
     decode_any_image_f32, is_raw_path, is_standard_image_path,
 };
@@ -7,6 +9,7 @@ use crate::color_engine::reference_match::{
     compute_reference_stats, generate_reference_match_base_lut, ReferenceStats,
 };
 use crate::color_engine::sharpen::apply_luminance_unsharp_mask_f32;
+use crate::color_engine::skin_smooth::apply_skin_smoothing_f32;
 use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::overlay_engine::{composite_overlays_post_lut, OverlayConfig, PreparedOverlayCache};
 use crate::print_manager::{flatten_rgba8_to_opaque_white_rgb8, save_rgb8_jpeg_with_srgb_icc};
@@ -81,6 +84,12 @@ pub enum BatchStrategy {
         tone_match: f32,
         skin_protection: f32,
         saved_look_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CustomLut {
+        lut_id: String,
+        #[serde(default)]
+        skin_protection: f32,
     },
 }
 
@@ -265,6 +274,7 @@ pub fn scan_folder(req: &BatchScanRequest) -> Result<BatchScanResult, String> {
 pub fn execute_batch_job<F>(
     job: &BatchJobRequest,
     ref_stats: Option<Arc<ReferenceStats>>,
+    custom_lut: Option<Arc<Lut3D>>,
     raw_concurrency: usize,
     cancel_flag: Arc<AtomicBool>,
     on_progress: F,
@@ -277,6 +287,9 @@ where
             "Reference Match batch mode requires an active Reference Still or Saved Look."
                 .to_string(),
         );
+    }
+    if matches!(job.strategy, BatchStrategy::CustomLut { .. }) && custom_lut.is_none() {
+        return Err("Custom .cube LUT batch mode requires a valid imported .cube LUT.".to_string());
     }
 
     let scan = scan_folder(&BatchScanRequest {
@@ -352,6 +365,7 @@ where
                         &out_root,
                         &job.strategy,
                         ref_stats.as_deref(),
+                        custom_lut.as_deref(),
                         &job.fine_tune,
                         overlay_cache.as_deref(),
                         job.export_format,
@@ -430,6 +444,7 @@ fn process_single_batch_item(
     out_root: &Path,
     strategy: &BatchStrategy,
     ref_stats: Option<&ReferenceStats>,
+    custom_lut: Option<&Lut3D>,
     fine_tune: &FineTuneParams,
     overlay_cache: Option<&PreparedOverlayCache>,
     export_format: BatchExportFormat,
@@ -468,10 +483,17 @@ fn process_single_batch_item(
                 *skin_protection,
             )
         }
+        BatchStrategy::CustomLut {
+            skin_protection, ..
+        } => {
+            let c_lut = custom_lut.ok_or_else(|| "Missing custom .cube LUT".to_string())?;
+            resample_lut_with_skin_protection(c_lut, 33, *skin_protection)
+        }
     };
 
     let full_lut = base_lut.bake_with_fine_tune(fine_tune, true);
     full_lut.apply_in_place_f32(&mut img);
+    apply_skin_smoothing_f32(&mut img, fine_tune.skin_smoothing, fine_tune.intensity);
     apply_luminance_unsharp_mask_f32(&mut img, fine_tune.sharpness, fine_tune.intensity);
 
     if cancel_flag.load(Ordering::Relaxed) {
@@ -637,7 +659,7 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let events = Mutex::new(Vec::new());
-        let summary = execute_batch_job(&job, None, 2, cancel, |ev| {
+        let summary = execute_batch_job(&job, None, None, 2, cancel, |ev| {
             events.lock().unwrap().push(ev);
         })
         .unwrap();
@@ -705,8 +727,15 @@ mod tests {
             overlay: Some(ov),
         };
 
-        let summary =
-            execute_batch_job(&job, None, 2, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let summary = execute_batch_job(
+            &job,
+            None,
+            None,
+            2,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(summary.succeeded, 1);
         assert!(out.join("guest_01.png").exists());
         assert!(

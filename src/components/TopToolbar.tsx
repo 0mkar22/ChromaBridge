@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   FolderOpen,
+  HelpCircle,
   ImagePlus,
   Plus,
   Printer,
@@ -26,6 +27,7 @@ interface TopToolbarProps {
   onOpenPhoto: () => void;
   onOpenFolder: () => void;
   onOpenPrint: () => void;
+  onOpenShortcuts: () => void;
   onOpenSettings: () => void;
 }
 
@@ -49,6 +51,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenPhoto,
   onOpenFolder,
   onOpenPrint,
+  onOpenShortcuts,
   onOpenSettings,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -290,6 +293,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <Printer className="w-3.5 h-3.5 text-[#89f0c2]" />
           <span className="hidden xl:inline">Print</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenShortcuts}
+          title="Keyboard Shortcuts Cheat-Sheet (?)"
+          className="p-1.5 rounded bg-[#2b2b2b] hover:bg-[#383838] border border-[#3d3d3d] text-[#c8c8c8] hover:text-white transition-colors cursor-pointer"
+        >
+          <HelpCircle className="w-4 h-4" />
         </button>
 
         <button

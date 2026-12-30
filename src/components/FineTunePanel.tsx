@@ -58,6 +58,7 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
     (fineTune.brightness ?? 0) !== 0 ||
     fineTune.contrast !== 0 ||
     fineTune.vibrance !== 0 ||
+    (fineTune.skinSmoothing ?? 0) !== 0 ||
     (fineTune.sharpness ?? 0) !== 0 ||
     fineTune.shadowSat !== 0 ||
     fineTune.highlightSat !== 0;
@@ -151,6 +152,14 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
             max={100}
             defaultValue={0}
             onChange={(v) => onChange({ ...fineTune, vibrance: v })}
+          />
+          <SliderRow
+            label="Skin Smooth"
+            value={fineTune.skinSmoothing ?? 0}
+            min={0}
+            max={100}
+            defaultValue={0}
+            onChange={(v) => onChange({ ...fineTune, skinSmoothing: v })}
           />
           <SliderRow
             label="Sharpness"

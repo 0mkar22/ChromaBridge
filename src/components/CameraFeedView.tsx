@@ -97,6 +97,7 @@ interface CameraFeedViewProps {
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
   filmstripCollapsed?: boolean;
   onToggleFilmstripCollapsed?: () => void;
+  externalHoldBefore?: boolean;
 }
 
 function computeAnchorPos(
@@ -277,6 +278,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   onQuickPrintLiveShot,
   filmstripCollapsed = false,
   onToggleFilmstripCollapsed,
+  externalHoldBefore = false,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -328,7 +330,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   } | null>(null);
 
   splitPosRef.current = splitPos;
-  holdBeforeRef.current = holdBefore;
+  holdBeforeRef.current = holdBefore || externalHoldBefore;
   fineTuneRef.current = fineTune;
   mirrorRef.current = mirror;
   liveGradeRef.current = liveGradeEnabled;

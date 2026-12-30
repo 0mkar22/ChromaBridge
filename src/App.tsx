@@ -7,6 +7,12 @@ import React, {
 } from "react";
 import { Download, ImageDown, Printer, RefreshCw } from "lucide-react";
 import { chromaApi } from "./lib/tauriClient";
+import {
+  computeCenteredPresetCropBox,
+  defaultCropForImage,
+  isIdentityCrop,
+  passesCullFilter,
+} from "./lib/cullingHelpers";
 import { TopToolbar } from "./components/TopToolbar";
 import { LutPreviewCanvas } from "./components/LutPreviewCanvas";
 import { CameraFeedView } from "./components/CameraFeedView";
@@ -22,6 +28,7 @@ import { PrintModal } from "./components/PrintModal";
 import { PrintPreviewModal } from "./components/PrintPreviewModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { EventSessionModal } from "./components/EventSessionModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import {
   DEFAULT_FINE_TUNE,
   DEFAULT_OVERLAY_CONFIG,
@@ -32,6 +39,10 @@ import {
   type BatchFileItem,
   type CameraResolutionPreset,
   type CreateEventSessionRequest,
+  type CropStraightenParams,
+  type CullFilterMode,
+  type CustomLutMeta,
+  type CustomPreset,
   type EventGradePreset,
   type EventSession,
   type FineTuneParams,
@@ -48,6 +59,7 @@ import {
   type OverlayPresetMeta,
   type OverlayVisualAssets,
   type PaperSizePreset,
+  type PhotoCullState,
   type PreviewLutPayload,
   type PrintExecutionReport,
   type PrintJobConfig,
@@ -129,15 +141,30 @@ function folderBaseName(dirPath: string): string {
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("edit");
   const [filmstripCollapsed, setFilmstripCollapsed] = useState<boolean>(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
+  const [keyHoldBefore, setKeyHoldBefore] = useState<boolean>(false);
+  const [zoomCommand, setZoomCommand] = useState<{
+    seq: number;
+    action: "in" | "out" | "reset";
+  } | null>(null);
 
-  // Event Session Workspace state
+  // Event Session Workspace & Filmstrip Culling state
   const [eventSessions, setEventSessions] = useState<EventSession[]>([]);
   const [activeEventSession, setActiveEventSession] =
     useState<EventSession | null>(null);
   const [showNewEventModal, setShowNewEventModal] = useState<boolean>(false);
+  const [photoCullMap, setPhotoCullMap] = useState<
+    Record<string, PhotoCullState>
+  >({});
+  const [cullFilter, setCullFilter] = useState<CullFilterMode>("all");
   const restoringSessionRef = useRef<boolean>(false);
   const activeEventSessionRef = useRef<EventSession | null>(null);
   activeEventSessionRef.current = activeEventSession;
+
+  // Per-photo non-destructive Crop & Straighten state
+  const [cropByPhotoKey, setCropByPhotoKey] = useState<
+    Record<string, CropStraightenParams>
+  >({});
 
   // Opened Folder Filmstrip state (via Top Bar "Open Folder")
   const [openedFolderDir, setOpenedFolderDir] = useState<string | null>(null);
@@ -153,10 +180,21 @@ export const App: React.FC = () => {
     null
   );
 
-  // Edit (Adaptive Grade) state
+  // Edit (Adaptive Grade / Imported .cube LUT / My Presets) state
+  const [editGradeMode, setEditGradeMode] = useState<
+    "adaptive" | "custom_lut"
+  >("adaptive");
   const [adaptiveStyle, setAdaptiveStyle] =
     useState<AdaptiveStyle>("auto_balance");
   const [adaptiveSkinProt, setAdaptiveSkinProt] = useState<number>(70);
+  const [customLuts, setCustomLuts] = useState<CustomLutMeta[]>([]);
+  const [selectedCustomLutId, setSelectedCustomLutId] = useState<
+    string | null
+  >(null);
+  const [customPresets, setCustomPresets] = useState<CustomPreset[]>([]);
+  const [activeCustomPresetId, setActiveCustomPresetId] = useState<
+    string | null
+  >(null);
 
   // Reference Match state
   const [reference, setReference] = useState<ReferenceAnalysisPayload | null>(
@@ -170,7 +208,7 @@ export const App: React.FC = () => {
   const [refToneMatch, setRefToneMatch] = useState<number>(55);
   const [refSkinProt, setRefSkinProt] = useState<number>(75);
 
-  // Shared preview LUT & real-time WebGL2 fine-tune sliders
+  // Shared preview LUT & real-time WebGL2 fine-tune sliders (including Skin Smoothing & Sharpness)
   const [previewLut, setPreviewLut] = useState<PreviewLutPayload | null>(null);
   const [fineTune, setFineTune] = useState<FineTuneParams>(DEFAULT_FINE_TUNE);
 
@@ -223,9 +261,9 @@ export const App: React.FC = () => {
   });
   const [liveWatchDir, setLiveWatchDir] = useState<string>("");
   const [liveOutputDir, setLiveOutputDir] = useState<string>("");
-  const [liveGradeMode, setLiveGradeMode] = useState<"adaptive" | "reference">(
-    "adaptive"
-  );
+  const [liveGradeMode, setLiveGradeMode] = useState<
+    "adaptive" | "reference" | "custom_lut"
+  >("adaptive");
   const [liveBehavior, setLiveBehavior] =
     useState<LiveProcessingBehavior>("auto_grade_and_save");
   const [liveExportFormat, setLiveExportFormat] =
@@ -312,6 +350,111 @@ export const App: React.FC = () => {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const activePhotoKey =
+    localSourcePath ?? loadedImage?.sourcePath ?? loadedImage?.sourceLabel ?? "";
+
+  const activeCrop: CropStraightenParams = useMemo(() => {
+    if (activePhotoKey && cropByPhotoKey[activePhotoKey]) {
+      return cropByPhotoKey[activePhotoKey];
+    }
+    return defaultCropForImage(
+      loadedImage?.origWidth ?? 4,
+      loadedImage?.origHeight ?? 3
+    );
+  }, [
+    activePhotoKey,
+    cropByPhotoKey,
+    loadedImage?.origWidth,
+    loadedImage?.origHeight,
+  ]);
+
+  const handleChangeActiveCrop = useCallback(
+    (next: CropStraightenParams) => {
+      if (!activePhotoKey) return;
+      setCropByPhotoKey((prev) => ({
+        ...prev,
+        [activePhotoKey]: next,
+      }));
+    },
+    [activePhotoKey]
+  );
+
+  const handleRotateActiveStill90Cw = useCallback(() => {
+    if (!loadedImage || !activePhotoKey) return;
+    const cur =
+      cropByPhotoKey[activePhotoKey] ??
+      defaultCropForImage(loadedImage.origWidth, loadedImage.origHeight);
+    const nextQt = (cur.quarterTurnsCw + 90) % 360;
+    const swapped = nextQt === 90 || nextQt === 270;
+    const rotW = swapped ? loadedImage.proxyHeight : loadedImage.proxyWidth;
+    const rotH = swapped ? loadedImage.proxyWidth : loadedImage.proxyHeight;
+    const nextPostRotAspect = rotW / Math.max(1, rotH);
+
+    if (cur.aspectPreset !== "free") {
+      const nextLandscape =
+        cur.aspectPreset === "original"
+          ? nextPostRotAspect >= 1
+          : !cur.aspectLandscape;
+      const box = computeCenteredPresetCropBox(
+        cur.aspectPreset,
+        nextLandscape,
+        nextPostRotAspect
+      );
+      setCropByPhotoKey((prev) => ({
+        ...prev,
+        [activePhotoKey]: {
+          ...cur,
+          ...box,
+          quarterTurnsCw: nextQt,
+          aspectLandscape: nextLandscape,
+        },
+      }));
+    } else {
+      setCropByPhotoKey((prev) => ({
+        ...prev,
+        [activePhotoKey]: {
+          ...cur,
+          quarterTurnsCw: nextQt,
+        },
+      }));
+    }
+  }, [loadedImage, activePhotoKey, cropByPhotoKey]);
+
+  // Filmstrip Star Rating & Reject Culling handlers
+  const handleSetPhotoRating = useCallback(
+    (photoKey: string, rating: number, toggleIfSame = false) => {
+      if (!photoKey) return;
+      const clamped = Math.min(5, Math.max(0, Math.round(rating)));
+      setPhotoCullMap((prev) => {
+        const cur = prev[photoKey] ?? { rating: 0, rejected: false };
+        const nextRating =
+          toggleIfSame && cur.rating === clamped ? 0 : clamped;
+        return {
+          ...prev,
+          [photoKey]: {
+            rating: nextRating,
+            rejected: nextRating > 0 ? false : cur.rejected,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleTogglePhotoRejected = useCallback((photoKey: string) => {
+    if (!photoKey) return;
+    setPhotoCullMap((prev) => {
+      const cur = prev[photoKey] ?? { rating: 0, rejected: false };
+      return {
+        ...prev,
+        [photoKey]: {
+          ...cur,
+          rejected: !cur.rejected,
+        },
+      };
+    });
+  }, []);
+
   // Increment active Event Session's `printCount` whenever prints complete
   const recordEventPrints = useCallback((copiesCount: number) => {
     const cur = activeEventSessionRef.current;
@@ -339,6 +482,8 @@ export const App: React.FC = () => {
         setLiveOutputDir(session.outputFolder);
         setLiveWatchDir(session.hotFolder);
         setFineTune(session.fineTuneState);
+        setPhotoCullMap(session.photoCull ?? {});
+        setActiveCustomPresetId(null);
 
         if (session.selectedPrinter) {
           setLiveAutoPrintJob((prev) => ({
@@ -359,9 +504,17 @@ export const App: React.FC = () => {
 
         const gp = session.activeGradePreset;
         if (gp.mode === "adaptive") {
+          setEditGradeMode("adaptive");
           setAdaptiveStyle(gp.style);
           setAdaptiveSkinProt(gp.skinProtection);
           setLiveGradeMode("adaptive");
+          setActiveSavedLookId(null);
+          setActiveTab((prev) => (prev === "reference" ? "edit" : prev));
+        } else if (gp.mode === "custom_lut") {
+          setEditGradeMode("custom_lut");
+          setSelectedCustomLutId(gp.lutId);
+          setAdaptiveSkinProt(gp.skinProtection);
+          setLiveGradeMode("custom_lut");
           setActiveSavedLookId(null);
           setActiveTab((prev) => (prev === "reference" ? "edit" : prev));
         } else {
@@ -419,7 +572,7 @@ export const App: React.FC = () => {
     []
   );
 
-  // Boot: load settings, saved looks, overlay presets, live/tether status, and saved Event Sessions
+  // Boot: load settings, saved looks, custom LUTs, custom presets, overlay presets, live/tether status, and Event Sessions
   useEffect(() => {
     Promise.all([
       chromaApi.getAppSettings().catch(() => null),
@@ -458,6 +611,16 @@ export const App: React.FC = () => {
     });
 
     chromaApi.listSavedLooks().then(setSavedLooks).catch(() => {});
+    chromaApi
+      .listCustomCubeLuts()
+      .then((luts) => {
+        setCustomLuts(luts);
+        if (luts.length > 0) {
+          setSelectedCustomLutId((prev) => prev ?? luts[0].id);
+        }
+      })
+      .catch(() => {});
+    chromaApi.listCustomPresets().then(setCustomPresets).catch(() => {});
     chromaApi.listOverlayPresets().then(setOverlayPresets).catch(() => {});
     chromaApi.getLiveCaptureStatus().then(setLiveStatus).catch(() => {});
     chromaApi.getTetherSessionStatus().then(setTetherSession).catch(() => {});
@@ -590,6 +753,20 @@ export const App: React.FC = () => {
         skinProtection: refSkinProt,
       };
     }
+
+    const effectiveCustomId = selectedCustomLutId ?? customLuts[0]?.id ?? "";
+    const wantCustomLut =
+      (activeTab === "edit" && editGradeMode === "custom_lut") ||
+      (activeTab === "live" && liveGradeMode === "custom_lut") ||
+      (activeTab === "batch" && editGradeMode === "custom_lut");
+    if (wantCustomLut && effectiveCustomId) {
+      return {
+        mode: "custom_lut",
+        lutId: effectiveCustomId,
+        skinProtection: adaptiveSkinProt,
+      };
+    }
+
     return {
       mode: "adaptive",
       style: adaptiveStyle,
@@ -597,7 +774,10 @@ export const App: React.FC = () => {
     };
   }, [
     activeTab,
+    editGradeMode,
     liveGradeMode,
+    selectedCustomLutId,
+    customLuts,
     reference,
     refColorMatch,
     refToneMatch,
@@ -616,13 +796,20 @@ export const App: React.FC = () => {
         skinProtection: refSkinProt,
       };
     }
+    if (activeGradeSpec.mode === "custom_lut") {
+      return {
+        mode: "custom_lut",
+        lutId: activeGradeSpec.lutId,
+        skinProtection: activeGradeSpec.skinProtection,
+      };
+    }
     return {
       mode: "adaptive",
       style: adaptiveStyle,
       skinProtection: adaptiveSkinProt,
     };
   }, [
-    activeGradeSpec.mode,
+    activeGradeSpec,
     activeSavedLookId,
     refColorMatch,
     refToneMatch,
@@ -631,7 +818,115 @@ export const App: React.FC = () => {
     adaptiveSkinProt,
   ]);
 
-  // Debounced auto-sync of workspace tweaks into the active Event Session
+  // Imported .cube LUT & Custom Preset ("My Presets") handlers
+  const handleImportCustomLut = useCallback(async () => {
+    const path = await chromaApi.pickCubeFile("Import 3D LUT (.cube)");
+    if (!path) return;
+    try {
+      const meta = await chromaApi.importCustomCubeLut(path);
+      setCustomLuts((prev) =>
+        [...prev.filter((l) => l.id !== meta.id), meta].sort((a, b) =>
+          a.name.localeCompare(b.name)
+        )
+      );
+      setSelectedCustomLutId(meta.id);
+      setEditGradeMode("custom_lut");
+      if (activeTab === "live") {
+        setLiveGradeMode("custom_lut");
+      }
+      setActiveCustomPresetId(null);
+      showToast(`Imported 3D LUT "${meta.name}" (${meta.originalSize}³)`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  }, [activeTab, showToast]);
+
+  const handleDeleteCustomLut = useCallback(
+    async (lutId: string) => {
+      try {
+        await chromaApi.deleteCustomCubeLut(lutId);
+        const remaining = customLuts.filter((l) => l.id !== lutId);
+        setCustomLuts(remaining);
+        if (selectedCustomLutId === lutId) {
+          setSelectedCustomLutId(remaining[0]?.id ?? null);
+          if (remaining.length === 0) {
+            setEditGradeMode("adaptive");
+            if (liveGradeMode === "custom_lut") {
+              setLiveGradeMode("adaptive");
+            }
+          }
+        }
+        showToast("Removed imported .cube LUT");
+      } catch (err) {
+        showToast(String(err), true);
+      }
+    },
+    [customLuts, selectedCustomLutId, liveGradeMode, showToast]
+  );
+
+  const handleApplyCustomPreset = useCallback(
+    async (preset: CustomPreset) => {
+      setActiveCustomPresetId(preset.id);
+      setFineTune(preset.fineTune);
+      const g = preset.grade;
+      if (g.mode === "adaptive") {
+        setEditGradeMode("adaptive");
+        setLiveGradeMode("adaptive");
+        setAdaptiveStyle(g.style);
+        setAdaptiveSkinProt(g.skinProtection);
+      } else if (g.mode === "custom_lut") {
+        setEditGradeMode("custom_lut");
+        setLiveGradeMode("custom_lut");
+        setSelectedCustomLutId(g.lutId);
+        setAdaptiveSkinProt(g.skinProtection);
+      } else {
+        setLiveGradeMode("reference");
+        setRefColorMatch(g.colorMatch);
+        setRefToneMatch(g.toneMatch);
+        setRefSkinProt(g.skinProtection);
+        setActiveSavedLookId(g.savedLookId);
+        if (g.savedLookId) {
+          try {
+            const payload = await chromaApi.selectSavedLook(g.savedLookId);
+            setReference(payload);
+          } catch {
+            // Keep slider state if look was deleted
+          }
+        }
+      }
+      showToast(`Applied preset "${preset.name}"`);
+    },
+    [showToast]
+  );
+
+  const handleSaveCustomPreset = useCallback(
+    async (name: string) => {
+      const saved = await chromaApi.saveCustomPreset(
+        name,
+        currentEventGradePreset,
+        fineTune
+      );
+      setCustomPresets((prev) =>
+        [...prev, saved].sort((a, b) => a.name.localeCompare(b.name))
+      );
+      setActiveCustomPresetId(saved.id);
+      showToast(`Saved "${saved.name}" to My Presets`);
+    },
+    [currentEventGradePreset, fineTune, showToast]
+  );
+
+  const handleDeleteCustomPreset = useCallback(
+    async (id: string) => {
+      await chromaApi.deleteCustomPreset(id);
+      setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+      if (activeCustomPresetId === id) {
+        setActiveCustomPresetId(null);
+      }
+    },
+    [activeCustomPresetId]
+  );
+
+  // Debounced auto-sync of workspace tweaks & culling flags into the active Event Session
   useEffect(() => {
     const cur = activeEventSessionRef.current;
     if (!cur || restoringSessionRef.current) return;
@@ -649,6 +944,7 @@ export const App: React.FC = () => {
         qrUrlTemplate: overlayConfig.qrUrlTemplate.trim(),
         selectedPrinter:
           liveAutoPrintJob.printerName.trim() || latest.selectedPrinter,
+        photoCull: photoCullMap,
       };
       activeEventSessionRef.current = nextSession;
       setActiveEventSession(nextSession);
@@ -667,6 +963,7 @@ export const App: React.FC = () => {
     activeOverlayPresetId,
     overlayConfig.qrUrlTemplate,
     liveAutoPrintJob.printerName,
+    photoCullMap,
   ]);
 
   const handleCreateEventSession = async (req: CreateEventSessionRequest) => {
@@ -994,7 +1291,13 @@ export const App: React.FC = () => {
 
   // Recompute fast 17x17x17 base 3D LUT in Rust whenever target image, mode, or base match parameters change
   useEffect(() => {
-    if (!loadedImage && !liveSceneAnalysis) return;
+    if (
+      !loadedImage &&
+      !liveSceneAnalysis &&
+      activeGradeSpec.mode !== "custom_lut"
+    ) {
+      return;
+    }
     let cancelled = false;
     chromaApi
       .computePreviewLut(activeGradeSpec)
@@ -1019,12 +1322,21 @@ export const App: React.FC = () => {
       if (activeFeedSelection || tetherSession.connected) {
         setInspectingStillWhileLive(true);
       }
-      const firstRec = payload.proposals.find((p) => p.style === adaptiveStyle);
-      if (firstRec) {
-        setAdaptiveSkinProt(firstRec.recommendedSkinProtection);
+      if (editGradeMode === "adaptive") {
+        const firstRec = payload.proposals.find(
+          (p) => p.style === adaptiveStyle
+        );
+        if (firstRec) {
+          setAdaptiveSkinProt(firstRec.recommendedSkinProtection);
+        }
       }
     },
-    [adaptiveStyle, activeFeedSelection, tetherSession.connected]
+    [
+      adaptiveStyle,
+      editGradeMode,
+      activeFeedSelection,
+      tetherSession.connected,
+    ]
   );
 
   const handleLoadLocalPath = useCallback(
@@ -1077,6 +1389,7 @@ export const App: React.FC = () => {
         const refPayload = await chromaApi.loadReferenceFromPath(path);
         setReference(refPayload);
         setActiveSavedLookId(null);
+        setActiveCustomPresetId(null);
         setActiveTab("reference");
         showToast(`Loaded reference still "${refPayload.name}"`);
       } catch (err) {
@@ -1086,7 +1399,7 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  // Native Tauri OS file drag-and-drop
+  // Native Tauri OS file drag-and-drop (also supports dropping .cube 3D LUT files directly!)
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     chromaApi
@@ -1094,6 +1407,25 @@ export const App: React.FC = () => {
         (paths, x, y) => {
           if (!paths.length) return;
           const filePath = paths[0];
+          if (filePath.toLowerCase().endsWith(".cube")) {
+            chromaApi
+              .importCustomCubeLut(filePath)
+              .then((meta) => {
+                setCustomLuts((prev) =>
+                  [...prev.filter((l) => l.id !== meta.id), meta].sort((a, b) =>
+                    a.name.localeCompare(b.name)
+                  )
+                );
+                setSelectedCustomLutId(meta.id);
+                setEditGradeMode("custom_lut");
+                setActiveTab("edit");
+                showToast(
+                  `Imported 3D LUT "${meta.name}" (${meta.originalSize}³)`
+                );
+              })
+              .catch((err) => showToast(String(err), true));
+            return;
+          }
           const refZone = document.getElementById("cb-reference-dropzone");
           if (refZone) {
             const dpr = window.devicePixelRatio || 1;
@@ -1120,7 +1452,7 @@ export const App: React.FC = () => {
     return () => {
       unlisten?.();
     };
-  }, [handleLoadLocalPath, handleLoadReferencePath]);
+  }, [handleLoadLocalPath, handleLoadReferencePath, showToast]);
 
   // Global Ctrl+V / Cmd+V clipboard paste listener
   useEffect(() => {
@@ -1305,16 +1637,19 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSelectLiveShot = async (item: LiveFilmstripItem) => {
-    setActiveLiveShotIndex(item.shotIndex);
-    setLoadedImage(item.imagePayload);
-    setLocalSourcePath(item.sourcePath);
-    setProposals(item.imagePayload.proposals);
-    if (activeFeedSelection || tetherSession.connected) {
-      setInspectingStillWhileLive(true);
-    }
-    chromaApi.loadLocalImage(item.sourcePath).catch(() => {});
-  };
+  const handleSelectLiveShot = useCallback(
+    async (item: LiveFilmstripItem) => {
+      setActiveLiveShotIndex(item.shotIndex);
+      setLoadedImage(item.imagePayload);
+      setLocalSourcePath(item.sourcePath);
+      setProposals(item.imagePayload.proposals);
+      if (activeFeedSelection || tetherSession.connected) {
+        setInspectingStillWhileLive(true);
+      }
+      chromaApi.loadLocalImage(item.sourcePath).catch(() => {});
+    },
+    [activeFeedSelection, tetherSession.connected]
+  );
 
   // Direct USB PTP Camera Tethering handlers
   const handleConnectTetherCamera = async (cam: TetherCameraInfo) => {
@@ -1376,7 +1711,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleTriggerTetherShutter = async () => {
+  const handleTriggerTetherShutter = useCallback(async () => {
     setBusyTriggeringShutter(true);
     try {
       await chromaApi.triggerTetherShutter();
@@ -1385,7 +1720,7 @@ export const App: React.FC = () => {
     } finally {
       setBusyTriggeringShutter(false);
     }
-  };
+  }, [showToast]);
 
   // Direct Camera Feed handlers
   const handleConnectCameraFeed = async (cfg: LiveFeedSelectionConfig) => {
@@ -1589,12 +1924,14 @@ export const App: React.FC = () => {
           );
         }
 
+        const itemCrop = cropByPhotoKey[item.sourcePath];
         const rep = await chromaApi.printImage({
           alreadyRenderedPath: item.sourcePath ? null : renderedPath,
           sourcePath: item.sourcePath,
           grade: activeGradeSpec,
           fineTune,
           overlay: hasAnyActiveOverlay ? overlayConfig : null,
+          crop: isIdentityCrop(itemCrop) ? null : itemCrop,
           printJob: job,
           shotIndex: item.shotIndex,
         });
@@ -1628,6 +1965,7 @@ export const App: React.FC = () => {
     [
       liveOutputDir,
       currentLiveDynamicSettings,
+      cropByPhotoKey,
       activeGradeSpec,
       fineTune,
       hasAnyActiveOverlay,
@@ -1730,12 +2068,14 @@ export const App: React.FC = () => {
     ) => {
       try {
         if (latestShot) {
+          const shotCrop = cropByPhotoKey[latestShot.sourcePath];
           const payload = await chromaApi.generatePrintPreview({
             alreadyRenderedPath: null,
             sourcePath: latestShot.sourcePath,
             grade: activeGradeSpec,
             fineTune,
             overlay: hasAnyActiveOverlay ? overlayConfig : null,
+            crop: isIdentityCrop(shotCrop) ? null : shotCrop,
             printJob: job,
             shotIndex: latestShot.shotIndex,
           });
@@ -1761,6 +2101,7 @@ export const App: React.FC = () => {
       }
     },
     [
+      cropByPhotoKey,
       activeGradeSpec,
       fineTune,
       hasAnyActiveOverlay,
@@ -1822,7 +2163,7 @@ export const App: React.FC = () => {
   };
 
   // Direct Print handlers
-  const handleOpenToolbarPrint = () => {
+  const handleOpenToolbarPrint = useCallback(() => {
     if (!loadedImage) return;
     setPrintModalTarget({
       open: true,
@@ -1831,7 +2172,7 @@ export const App: React.FC = () => {
       sourcePath: localSourcePath,
       shotIndex: activeLiveShotIndex ?? 1,
     });
-  };
+  }, [loadedImage, localSourcePath, activeLiveShotIndex]);
 
   const handleQuickPrintLiveShot = (item: LiveFilmstripItem) => {
     setPrintModalTarget({
@@ -1849,12 +2190,16 @@ export const App: React.FC = () => {
   ) => {
     showToast(`Printing to ${job.printerName}...`);
     try {
+      const targetCrop = printModalTarget.sourcePath
+        ? cropByPhotoKey[printModalTarget.sourcePath]
+        : activeCrop;
       const rep = await chromaApi.printImage({
         alreadyRenderedPath: printModalTarget.alreadyRenderedPath,
         sourcePath: printModalTarget.sourcePath,
         grade: activeGradeSpec,
         fineTune,
         overlay: includeOverlays ? overlayConfig : null,
+        crop: isIdentityCrop(targetCrop) ? null : targetCrop,
         printJob: job,
         shotIndex: printModalTarget.shotIndex,
       });
@@ -1893,12 +2238,16 @@ export const App: React.FC = () => {
     includeOverlays: boolean
   ) => {
     try {
+      const targetCrop = printModalTarget.sourcePath
+        ? cropByPhotoKey[printModalTarget.sourcePath]
+        : activeCrop;
       const payload = await chromaApi.generatePrintPreview({
         alreadyRenderedPath: printModalTarget.alreadyRenderedPath,
         sourcePath: printModalTarget.sourcePath,
         grade: activeGradeSpec,
         fineTune,
         overlay: includeOverlays ? overlayConfig : null,
+        crop: isIdentityCrop(targetCrop) ? null : targetCrop,
         printJob: job,
         shotIndex: printModalTarget.shotIndex,
       });
@@ -1963,7 +2312,8 @@ export const App: React.FC = () => {
         dest,
         activeGradeSpec,
         fineTune,
-        overlayConfig
+        overlayConfig,
+        isIdentityCrop(activeCrop) ? null : activeCrop
       );
       showToast("Saved full-resolution graded photo");
     } catch (err) {
@@ -1994,6 +2344,226 @@ export const App: React.FC = () => {
     liveSceneAnalysis?.diagnostics ??
     null;
 
+  // Step through visible (cull-filtered) filmstrip items via Left/Right arrow keys
+  const handleStepFilmstrip = useCallback(
+    (delta: -1 | 1) => {
+      const useLive =
+        activeLiveShotIndex !== null ||
+        (liveFilmstrip.length > 0 && folderItems.length === 0);
+      if (useLive) {
+        const visibleLive = liveFilmstrip.filter((shot) =>
+          passesCullFilter(photoCullMap[shot.sourcePath], cullFilter)
+        );
+        if (visibleLive.length === 0) return;
+        const curIdx = visibleLive.findIndex(
+          (s) => s.shotIndex === activeLiveShotIndex
+        );
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : Math.min(visibleLive.length - 1, Math.max(0, curIdx + delta));
+        const target = visibleLive[nextIdx];
+        if (target) {
+          void handleSelectLiveShot(target);
+        }
+        return;
+      }
+
+      const visibleFolder = folderItems.filter((it) =>
+        passesCullFilter(photoCullMap[it.path], cullFilter)
+      );
+      if (visibleFolder.length === 0) return;
+      const curIdx = visibleFolder.findIndex(
+        (it) => it.path === localSourcePath
+      );
+      const nextIdx =
+        curIdx < 0
+          ? 0
+          : Math.min(visibleFolder.length - 1, Math.max(0, curIdx + delta));
+      const target = visibleFolder[nextIdx];
+      if (target) {
+        void handleLoadLocalPath(target.path);
+      }
+    },
+    [
+      activeLiveShotIndex,
+      liveFilmstrip,
+      folderItems,
+      photoCullMap,
+      cullFilter,
+      localSourcePath,
+      handleSelectLiveShot,
+      handleLoadLocalPath,
+    ]
+  );
+
+  // Global Workstation Keyboard Shortcuts (paused while typing inside text inputs or form modals)
+  useEffect(() => {
+    const isEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      if (tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable) {
+        return true;
+      }
+      if (tag === "INPUT") {
+        const inputType = (el as HTMLInputElement).type;
+        return inputType !== "range" && inputType !== "checkbox";
+      }
+      return false;
+    };
+
+    const hasBlockingFormModal =
+      showNewEventModal ||
+      showSettings ||
+      printModalTarget.open ||
+      Boolean(inAppPrintPreview);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditable(e.target) || hasBlockingFormModal) return;
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcutsModal((o) => !o);
+        return;
+      }
+      if (showShortcutsModal) return;
+
+      if (e.code === "Backslash" || e.key === "\\") {
+        e.preventDefault();
+        setKeyHoldBefore(true);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.code === "Space" && !e.repeat) {
+        if (tetherSession.connected) {
+          e.preventDefault();
+          void handleTriggerTetherShutter();
+        } else if (activeFeedSelection) {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent("cb-trigger-snapshot"));
+        }
+        return;
+      }
+
+      if ((e.key === "p" || e.key === "P") && !e.repeat) {
+        if (loadedImage) {
+          e.preventDefault();
+          handleOpenToolbarPrint();
+        }
+        return;
+      }
+
+      if ((e.key === "r" || e.key === "R") && !e.repeat) {
+        if (isViewingLiveStream) {
+          e.preventDefault();
+          handleRotateLiveStep(90);
+        } else if (loadedImage) {
+          e.preventDefault();
+          handleRotateActiveStill90Cw();
+        }
+        return;
+      }
+
+      if (
+        (e.key === "1" ||
+          e.key === "2" ||
+          e.key === "3" ||
+          e.key === "4" ||
+          e.key === "5") &&
+        !e.repeat
+      ) {
+        if (activePhotoKey) {
+          e.preventDefault();
+          handleSetPhotoRating(activePhotoKey, Number(e.key), true);
+        }
+        return;
+      }
+
+      if ((e.key === "x" || e.key === "X") && !e.repeat) {
+        if (activePhotoKey) {
+          e.preventDefault();
+          handleTogglePhotoRejected(activePhotoKey);
+        }
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleStepFilmstrip(-1);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleStepFilmstrip(1);
+        return;
+      }
+
+      if (
+        (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") &&
+        loadedImage &&
+        !isViewingLiveStream
+      ) {
+        e.preventDefault();
+        setZoomCommand((z) => ({ seq: (z?.seq ?? 0) + 1, action: "in" }));
+        return;
+      }
+      if (
+        (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") &&
+        loadedImage &&
+        !isViewingLiveStream
+      ) {
+        e.preventDefault();
+        setZoomCommand((z) => ({ seq: (z?.seq ?? 0) + 1, action: "out" }));
+        return;
+      }
+      if (
+        (e.key === "0" || e.code === "Numpad0") &&
+        loadedImage &&
+        !isViewingLiveStream
+      ) {
+        e.preventDefault();
+        setZoomCommand((z) => ({ seq: (z?.seq ?? 0) + 1, action: "reset" }));
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Backslash" || e.key === "\\") {
+        setKeyHoldBefore(false);
+      }
+    };
+
+    const onBlur = () => setKeyHoldBefore(false);
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [
+    showNewEventModal,
+    showSettings,
+    printModalTarget.open,
+    inAppPrintPreview,
+    showShortcutsModal,
+    tetherSession.connected,
+    activeFeedSelection,
+    loadedImage,
+    isViewingLiveStream,
+    activePhotoKey,
+    handleTriggerTetherShutter,
+    handleOpenToolbarPrint,
+    handleRotateLiveStep,
+    handleRotateActiveStill90Cw,
+    handleSetPhotoRating,
+    handleTogglePhotoRejected,
+    handleStepFilmstrip,
+  ]);
+
   return (
     <div className="flex flex-col h-screen w-screen bg-[#1b1b1b] text-[#ebebeb] overflow-hidden">
       {/* Zone 1: Top Workstation Bar */}
@@ -2010,6 +2580,7 @@ export const App: React.FC = () => {
         onOpenPhoto={() => void handleOpenLocalFile()}
         onOpenFolder={() => void handleOpenFolder()}
         onOpenPrint={handleOpenToolbarPrint}
+        onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenSettings={() => setShowSettings(true)}
       />
 
@@ -2062,6 +2633,7 @@ export const App: React.FC = () => {
               onToggleFilmstripCollapsed={() =>
                 setFilmstripCollapsed((c) => !c)
               }
+              externalHoldBefore={keyHoldBefore}
             />
           ) : activeFeedSelection && !inspectingStillWhileLive ? (
             <CameraFeedView
@@ -2107,6 +2679,7 @@ export const App: React.FC = () => {
               onToggleFilmstripCollapsed={() =>
                 setFilmstripCollapsed((c) => !c)
               }
+              externalHoldBefore={keyHoldBefore}
             />
           ) : (
             <LutPreviewCanvas
@@ -2114,6 +2687,10 @@ export const App: React.FC = () => {
               activeSourcePath={localSourcePath}
               previewLut={previewLut}
               fineTune={fineTune}
+              crop={activeCrop}
+              onChangeCrop={handleChangeActiveCrop}
+              externalHoldBefore={keyHoldBefore}
+              zoomCommand={zoomCommand}
               overlayConfig={overlayConfig}
               overlayAssets={overlayAssets}
               liveFilmstrip={liveFilmstrip}
@@ -2124,6 +2701,11 @@ export const App: React.FC = () => {
               }
               folderItems={folderItems}
               folderThumbs={folderThumbs}
+              photoCullMap={photoCullMap}
+              cullFilter={cullFilter}
+              onChangeCullFilter={setCullFilter}
+              onSetPhotoRating={(key, r) => handleSetPhotoRating(key, r, false)}
+              onTogglePhotoRejected={handleTogglePhotoRejected}
               filmstripCollapsed={filmstripCollapsed}
               onToggleFilmstripCollapsed={() =>
                 setFilmstripCollapsed((c) => !c)
@@ -2146,6 +2728,8 @@ export const App: React.FC = () => {
               onPreviewPrintActiveLiveShot={(job) => {
                 const target =
                   selectedPendingLiveShot ?? liveFilmstrip[0] ?? null;
+                const srcKey = target?.sourcePath ?? localSourcePath ?? "";
+                const c = srcKey ? cropByPhotoKey[srcKey] : activeCrop;
                 chromaApi
                   .generatePrintPreview({
                     alreadyRenderedPath: null,
@@ -2153,6 +2737,7 @@ export const App: React.FC = () => {
                     grade: activeGradeSpec,
                     fineTune,
                     overlay: hasAnyActiveOverlay ? overlayConfig : null,
+                    crop: isIdentityCrop(c) ? null : c,
                     printJob: job,
                     shotIndex: target?.shotIndex ?? activeLiveShotIndex ?? 1,
                   })
@@ -2213,13 +2798,20 @@ export const App: React.FC = () => {
               <AdaptiveTab
                 proposals={proposals}
                 selectedStyle={adaptiveStyle}
+                activeGradeMode={editGradeMode}
+                selectedCustomLutId={selectedCustomLutId}
+                customLuts={customLuts}
+                customPresets={customPresets}
+                activePresetId={activeCustomPresetId}
                 skinProtection={adaptiveSkinProt}
                 aiRefinement={aiRefinement}
                 busyAi={busyAi}
                 hasImage={Boolean(loadedImage || liveSceneAnalysis)}
                 hasApiKey={Boolean(settings.geminiApiKey.trim())}
                 onSelectStyle={(style, recSkin, recSharpness) => {
+                  setEditGradeMode("adaptive");
                   setAdaptiveStyle(style);
+                  setActiveCustomPresetId(null);
                   if (typeof recSkin === "number") {
                     setAdaptiveSkinProt(recSkin);
                   }
@@ -2230,7 +2822,20 @@ export const App: React.FC = () => {
                     }));
                   }
                 }}
-                onChangeSkinProtection={setAdaptiveSkinProt}
+                onSelectCustomLut={(lutId) => {
+                  setSelectedCustomLutId(lutId);
+                  setEditGradeMode("custom_lut");
+                  setActiveCustomPresetId(null);
+                }}
+                onImportCustomLut={() => void handleImportCustomLut()}
+                onDeleteCustomLut={(id) => void handleDeleteCustomLut(id)}
+                onApplyCustomPreset={(p) => void handleApplyCustomPreset(p)}
+                onSaveCustomPreset={handleSaveCustomPreset}
+                onDeleteCustomPreset={(id) => void handleDeleteCustomPreset(id)}
+                onChangeSkinProtection={(v) => {
+                  setAdaptiveSkinProt(v);
+                  setActiveCustomPresetId(null);
+                }}
                 onRunAiVision={handleRunAiVision}
                 onOpenSettings={() => setShowSettings(true)}
               />
@@ -2293,6 +2898,12 @@ export const App: React.FC = () => {
                 refToneMatch={refToneMatch}
                 refSkinProtection={refSkinProt}
                 savedLooks={savedLooks}
+                customLuts={customLuts}
+                selectedCustomLutId={selectedCustomLutId}
+                customPresets={customPresets}
+                activePresetId={activeCustomPresetId}
+                onApplyCustomPreset={(p) => void handleApplyCustomPreset(p)}
+                onImportCustomLut={() => void handleImportCustomLut()}
                 overlayConfig={overlayConfig}
                 onOpenOverlayDrawer={() => setOverlayOpen(true)}
                 onSpotCheckFile={handleLoadLocalPath}
@@ -2335,7 +2946,10 @@ export const App: React.FC = () => {
                 liveGradeMode={liveGradeMode}
                 onChangeLiveGradeMode={setLiveGradeMode}
                 adaptiveStyle={adaptiveStyle}
-                onChangeAdaptiveStyle={setAdaptiveStyle}
+                onChangeAdaptiveStyle={(s) => {
+                  setAdaptiveStyle(s);
+                  setActiveCustomPresetId(null);
+                }}
                 activeReference={reference}
                 savedLooks={savedLooks}
                 onSelectSavedLook={async (id) => {
@@ -2347,6 +2961,17 @@ export const App: React.FC = () => {
                     showToast(String(err), true);
                   }
                 }}
+                customLuts={customLuts}
+                selectedCustomLutId={selectedCustomLutId}
+                onSelectCustomLut={(id) => {
+                  setSelectedCustomLutId(id);
+                  setLiveGradeMode("custom_lut");
+                  setActiveCustomPresetId(null);
+                }}
+                onImportCustomLut={() => void handleImportCustomLut()}
+                customPresets={customPresets}
+                activePresetId={activeCustomPresetId}
+                onApplyCustomPreset={(p) => void handleApplyCustomPreset(p)}
                 overlayConfig={overlayConfig}
                 onChangeOverlayConfig={setOverlayConfig}
                 onOpenOverlayDrawer={() => setOverlayOpen(true)}
@@ -2411,7 +3036,7 @@ export const App: React.FC = () => {
             }}
           />
 
-          {/* Collapsible Fine-Tune & Split Tone Section */}
+          {/* Collapsible Fine-Tune, Skin Smoothing & Split Tone Section */}
           <FineTunePanel fineTune={fineTune} onChange={setFineTune} />
 
           {/* Docked Inspector Export & Print Footer */}
@@ -2435,7 +3060,7 @@ export const App: React.FC = () => {
                 onDoubleClick={() =>
                   setFineTune({ ...fineTune, intensity: 1.0 })
                 }
-                title="Global grade & sharpening blend intensity (double-click for 100%)"
+                title="Global grade, skin smoothing & sharpening blend intensity (double-click for 100%)"
                 className="cb-slider"
               />
               <span className="text-[11px] text-right font-medium text-[#e5e5e5] tabular-nums">
@@ -2458,7 +3083,7 @@ export const App: React.FC = () => {
                 type="button"
                 disabled={!loadedImage}
                 onClick={handleOpenToolbarPrint}
-                title="Open Direct Print & In-App Paper Preview"
+                title="Open Direct Print & In-App Paper Preview (P)"
                 className="flex items-center justify-center gap-1 px-2.5 py-1.5 rounded bg-[#2d2d2d] hover:bg-[#3a3a3a] disabled:opacity-40 border border-[#404040] text-[11px] text-[#e2e2e2] cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5 text-[#89f0c2]" />
@@ -2469,7 +3094,7 @@ export const App: React.FC = () => {
                 type="button"
                 disabled={!loadedImage || busyApplying}
                 onClick={handleSaveStandaloneImage}
-                title="Export full-resolution graded photo (composites active Frame, Logo & QR)"
+                title="Export full-resolution graded & cropped photo (composites active Frame, Logo & QR)"
                 className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-3 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11.5px] transition-colors cursor-pointer"
               >
                 {busyApplying ? (
@@ -2496,10 +3121,15 @@ export const App: React.FC = () => {
             liveAutoPrintJob.printerName || settings.lastPrinterName
           }
           savedLooks={savedLooks}
+          customLuts={customLuts}
           overlayPresets={overlayPresets}
           onCreate={handleCreateEventSession}
           onClose={() => setShowNewEventModal(false)}
         />
+      )}
+
+      {showShortcutsModal && (
+        <ShortcutsModal onClose={() => setShowShortcutsModal(false)} />
       )}
 
       {printModalTarget.open && (

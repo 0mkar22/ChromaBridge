@@ -324,6 +324,7 @@ pub fn grade_composite_and_save_photo(
     shot_index: usize,
     dyn_cfg: &LiveCaptureDynamicSettings,
     active_ref_stats: Option<&ReferenceStats>,
+    active_custom_lut: Option<&crate::color_engine::lut::Lut3D>,
     overlay_cache: &PreparedOverlayCache,
     decoded_override: Option<RgbF32Image>,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<String>), String> {
@@ -364,10 +365,28 @@ pub fn grade_composite_and_save_photo(
                 crate::color_engine::lut::Lut3D::identity(33)
             }
         }
+        GradeSpec::CustomLut {
+            skin_protection, ..
+        } => {
+            if let Some(c_lut) = active_custom_lut {
+                crate::color_engine::lut_parser::resample_lut_with_skin_protection(
+                    c_lut,
+                    33,
+                    *skin_protection,
+                )
+            } else {
+                crate::color_engine::lut::Lut3D::identity(33)
+            }
+        }
     };
 
     let full_lut = base_lut.bake_with_fine_tune(&dyn_cfg.fine_tune, true);
     full_lut.apply_in_place_f32(&mut img);
+    crate::color_engine::skin_smooth::apply_skin_smoothing_f32(
+        &mut img,
+        dyn_cfg.fine_tune.skin_smoothing,
+        dyn_cfg.fine_tune.intensity,
+    );
     apply_luminance_unsharp_mask_f32(
         &mut img,
         dyn_cfg.fine_tune.sharpness,
@@ -679,12 +698,28 @@ pub fn spawn_live_camera_watcher(
                         .ok()
                         .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.stats)));
 
+                    let custom_lut_arc = match &dyn_cfg.grade {
+                        GradeSpec::CustomLut { lut_id, .. } => app
+                            .path()
+                            .app_data_dir()
+                            .ok()
+                            .and_then(|dir| {
+                                crate::preset_manager::resolve_custom_lut_cached(
+                                    lut_id, &dir, &app_state,
+                                )
+                                .ok()
+                            })
+                            .map(|(_, lut)| lut),
+                        _ => None,
+                    };
+
                     match grade_composite_and_save_photo(
                         &path,
                         &output_dir_thread,
                         shot_idx,
                         &dyn_cfg,
                         ref_stats_arc.as_deref(),
+                        custom_lut_arc.as_deref(),
                         &active_overlay_cache,
                         Some(full_f32),
                     ) {

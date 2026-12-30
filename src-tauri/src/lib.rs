@@ -4,6 +4,7 @@ pub mod camera_watcher;
 pub mod color_engine;
 pub mod commands;
 pub mod overlay_engine;
+pub mod preset_manager;
 pub mod print_manager;
 pub mod session_manager;
 pub mod state;
@@ -94,6 +95,12 @@ pub fn run() {
             commands::load_event_session,
             commands::update_event_session,
             commands::delete_event_session,
+            commands::import_custom_cube_lut,
+            commands::list_custom_cube_luts,
+            commands::delete_custom_cube_lut,
+            commands::list_custom_presets,
+            commands::save_custom_preset,
+            commands::delete_custom_preset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChromaBridge Tauri application");

@@ -2,10 +2,19 @@ use crate::color_engine::adaptive::AdaptiveStyle;
 use crate::color_engine::FineTuneParams;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const SESSIONS_FILENAME: &str = "event_sessions.json";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoCullState {
+    /// 0 = unrated, 1..=5 = star rating
+    pub rating: u8,
+    pub rejected: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -21,6 +30,12 @@ pub enum EventGradePreset {
         saved_look_id: Option<String>,
         color_match: f32,
         tone_match: f32,
+        skin_protection: f32,
+    },
+    #[serde(rename_all = "camelCase")]
+    CustomLut {
+        lut_id: String,
+        #[serde(default)]
         skin_protection: f32,
     },
 }
@@ -54,6 +69,8 @@ pub struct EventSession {
     pub selected_printer: String,
     #[serde(default)]
     pub print_count: u32,
+    #[serde(default)]
+    pub photo_cull: BTreeMap<String, PhotoCullState>,
     pub created_at: String,
 }
 
@@ -152,6 +169,7 @@ pub fn create_session_in_dir(
         qr_url_template: req.qr_url_template.trim().to_string(),
         selected_printer: req.selected_printer.trim().to_string(),
         print_count: 0,
+        photo_cull: BTreeMap::new(),
         created_at: now.to_rfc3339(),
     };
 
@@ -274,11 +292,25 @@ mod tests {
         let loaded_second = load_session_in_dir(app_dir, &second.id).unwrap();
         assert_eq!(loaded_second, second);
 
-        // Update print_count, QR URL, and fine-tune sliders and verify persistence across reload
+        // Update print_count, QR URL, fine-tune sliders, and photo culling flags and verify persistence across reload
         let mut modified = loaded_first.clone();
         modified.print_count = 27;
         modified.qr_url_template = "https://photos.example.com/summit/{index}".to_string();
         modified.fine_tune_state.brightness = 12.0;
+        modified.photo_cull.insert(
+            "C:/Events/Gala/DSC0001.JPG".to_string(),
+            PhotoCullState {
+                rating: 5,
+                rejected: false,
+            },
+        );
+        modified.photo_cull.insert(
+            "C:/Events/Gala/DSC0002.JPG".to_string(),
+            PhotoCullState {
+                rating: 0,
+                rejected: true,
+            },
+        );
         let saved_mod = update_session_in_dir(app_dir, modified).unwrap();
         assert_eq!(saved_mod.print_count, 27);
         assert_eq!(saved_mod.created_at, first.created_at);
@@ -286,6 +318,14 @@ mod tests {
         let reloaded = load_session_in_dir(app_dir, &first.id).unwrap();
         assert_eq!(reloaded.print_count, 27);
         assert_eq!(reloaded.fine_tune_state.brightness, 12.0);
+        assert_eq!(
+            reloaded.photo_cull["C:/Events/Gala/DSC0001.JPG"],
+            PhotoCullState {
+                rating: 5,
+                rejected: false,
+            }
+        );
+        assert!(reloaded.photo_cull["C:/Events/Gala/DSC0002.JPG"].rejected);
         assert_eq!(
             reloaded.qr_url_template,
             "https://photos.example.com/summit/{index}"

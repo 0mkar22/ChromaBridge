@@ -351,12 +351,28 @@ fn spawn_intake_grade_processor(
                     .ok()
                     .and_then(|g| g.as_ref().map(|r| Arc::clone(&r.stats)));
 
+                let custom_lut_arc = match &dyn_cfg.grade {
+                    crate::commands::GradeSpec::CustomLut { lut_id, .. } => app
+                        .path()
+                        .app_data_dir()
+                        .ok()
+                        .and_then(|dir| {
+                            crate::preset_manager::resolve_custom_lut_cached(
+                                lut_id, &dir, &app_state,
+                            )
+                            .ok()
+                        })
+                        .map(|(_, lut)| lut),
+                    _ => None,
+                };
+
                 match grade_composite_and_save_photo(
                     &path,
                     &job.output_dir,
                     shot_idx,
                     &dyn_cfg,
                     ref_stats_arc.as_deref(),
+                    custom_lut_arc.as_deref(),
                     &overlay_cache,
                     Some(full_f32),
                 ) {

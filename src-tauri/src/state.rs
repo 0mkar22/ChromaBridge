@@ -2,10 +2,12 @@ use crate::camera_watcher::LiveWatcherHandle;
 use crate::color_engine::adaptive::AiVisionRefinement;
 use crate::color_engine::analyzer::ImageDiagnostics;
 use crate::color_engine::live_smoother::LiveLightingSmoother;
+use crate::color_engine::lut::Lut3D;
 use crate::color_engine::reference_match::ReferenceStats;
 use crate::color_engine::RgbF32Image;
 use crate::tether::TetherSessionHandle;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -110,6 +112,7 @@ pub struct SavedLookMeta {
 pub struct AppState {
     pub active_image: Mutex<Option<CachedTargetImage>>,
     pub active_reference: Mutex<Option<CachedReference>>,
+    pub custom_luts: Mutex<HashMap<String, (String, Arc<Lut3D>)>>,
     pub ai_refinement: Mutex<Option<AiVisionRefinement>>,
     pub live_smoother: Mutex<LiveLightingSmoother>,
     pub batch_cancel_flag: Mutex<Arc<AtomicBool>>,
@@ -124,6 +127,7 @@ impl AppState {
         Self {
             active_image: Mutex::new(None),
             active_reference: Mutex::new(None),
+            custom_luts: Mutex::new(HashMap::new()),
             ai_refinement: Mutex::new(None),
             live_smoother: Mutex::new(LiveLightingSmoother::default()),
             batch_cancel_flag: Mutex::new(Arc::new(AtomicBool::new(false))),

@@ -13,10 +13,14 @@
      - **Right Inspector (`360px`):** Real-time RGB/Luma histogram & CIELAB diagnostics, mode controls, Overlay/Frame/QR panel, Fine-Tune & Split-Tone sliders, and standalone Save Photo / `.cube` 3D LUT / Direct Print actions.
    - **Event Session Workspaces (`<app_data_dir>/event_sessions.json`):** Create and switch named event sessions storing `outputFolder`, `hotFolder`, `activeGradePreset`, `fineTuneState`, `overlayPresetId`, `qrUrlTemplate`, `selectedPrinter`, and a live `printCount` counter — restoring an entire event setup in a single click.
 
-2. **Real-Time 60 FPS WebGL2 3D LUT & Spatial Unsharp Mask Preview**
-   - Rust computes a fast `17×17×17` base 3D LUT in `<3 ms` on mode/parameter changes while a WebGL2 `sampler3D` fragment shader evaluates trilinear LUT interpolation, global Intensity, Brightness, Contrast, Temperature, Tint, Split-Toning, Vibrance, post-LUT luminance Unsharp Mask sharpening, and an interactive Before/After split divider at 60 FPS.
+2. **Real-Time 60 FPS WebGL2 3D LUT, Crop & Straighten, Skin Smoothing & Spatial USM Preview**
+   - Rust computes a fast `17×17×17` base 3D LUT in `<3 ms` on mode/parameter changes while a WebGL2 `sampler3D` fragment shader evaluates non-destructive **Crop & Straighten** (`Free`, `Original`, `4×6`, `5×7`, `1:1`, `4:5`, `16:9`, `-15°..+15°` auto-scaled horizon straighten), trilinear LUT interpolation, global Intensity, Brightness, Contrast, Temperature, Tint, Split-Toning, Vibrance, **skin-masked edge-preserving bilateral Skin Smoothing**, post-LUT luminance Unsharp Mask sharpening, and an interactive Before/After split divider at 60 FPS.
 
-3. **Four Integrated Workstation Modes**
+3. **`.cube` 3D LUT Import, "My Presets" Library & Filmstrip Culling**
+   - **`.cube` 3D LUT Importer (`lut_parser.rs` & `preset_manager.rs`):** Import standard `17³`, `33³`, or `65³` `.cube` 3D LUTs (respecting `DOMAIN_MIN` / `DOMAIN_MAX`) into `<app_data_dir>/custom_luts/` and bundle any look + Fine-Tune + Split Tone + Skin Smoothing + Sharpness into one-click **My Presets** across `Edit`, `Live Capture`, and `Batch`.
+   - **Filmstrip Culling & Global Shortcuts (`ShortcutsModal.tsx`):** Per-photo **Star Rating (`1–5`)** and **Reject (`X`)** flags persisted in the active Event Session (`All`, `Rated 3+`, `Hide Rejected` filter pills), plus workstation shortcuts (`Space` Capture, `P` Print, `R` Rotate 90°, `\` Hold Before, `1–5` Rate, `X` Reject, `←/→` Navigate, `+/-/0` Zoom, `?` Shortcuts).
+
+4. **Four Integrated Workstation Modes**
    - **Edit (Adaptive Auto-Grade):** Diagnostics-driven proposals (**Auto Balance**, **Cinematic Complementary**, **Film Emulation**, **Moody / Editorial**) tailored to dynamic range, perceptual brightness, Laplacian sharpness, CIELAB `a*`/`b*` illuminant cast, K-means++ dominant palette, and elliptical skin-tone protection. Works **100% offline** by default, with optional Gemini Vision scene refinement in Preferences.
    - **Reference Match:** Load any movie still or photo via drag-and-drop, file dialog, or `Ctrl+V` / `Cmd+V` clipboard paste. Uses closed-form **2×2 Monge-Kantorovich linear optimal transport** for `(a*, b*)` chrominance alignment, Gaussian-smoothed slope-clamped **CDF quantile matching** for `L*` contrast, **Skin Tone Protection** (`0–100%`), and locally pinned **Saved Reference Looks**.
    - **Live Capture (Direct USB PTP Tethering, UVC Feed & Hot Folder):**

@@ -96,6 +96,7 @@ export interface FineTuneParams {
   brightness: number; // -100 .. 100
   contrast: number; // -100 .. 100
   vibrance: number; // -100 .. 100
+  skinSmoothing: number; // 0 .. 100 (spatial post-LUT skin-masked bilateral smoothing)
   sharpness: number; // 0 .. 100 (spatial post-LUT luminance USM)
   shadowHue: number; // 0 .. 360
   shadowSat: number; // 0 .. 100
@@ -110,11 +111,43 @@ export const DEFAULT_FINE_TUNE: FineTuneParams = {
   brightness: 0,
   contrast: 0,
   vibrance: 0,
+  skinSmoothing: 0,
   sharpness: 0,
   shadowHue: 210,
   shadowSat: 0,
   highlightHue: 40,
   highlightSat: 0,
+};
+
+export type CropAspectPreset =
+  | "free"
+  | "original"
+  | "4x6"
+  | "5x7"
+  | "1x1"
+  | "4x5"
+  | "16x9";
+
+export interface CropStraightenParams {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  straightenDeg: number;
+  quarterTurnsCw: number;
+  aspectPreset: CropAspectPreset;
+  aspectLandscape: boolean;
+}
+
+export const DEFAULT_CROP_STRAIGHTEN: CropStraightenParams = {
+  x: 0,
+  y: 0,
+  width: 1,
+  height: 1,
+  straightenDeg: 0,
+  quarterTurnsCw: 0,
+  aspectPreset: "original",
+  aspectLandscape: true,
 };
 
 export type GradeSpec =
@@ -127,6 +160,11 @@ export type GradeSpec =
       mode: "reference";
       colorMatch: number;
       toneMatch: number;
+      skinProtection: number;
+    }
+  | {
+      mode: "custom_lut";
+      lutId: string;
       skinProtection: number;
     };
 
@@ -417,6 +455,11 @@ export type BatchStrategy =
       toneMatch: number;
       skinProtection: number;
       savedLookId: string | null;
+    }
+  | {
+      mode: "custom_lut";
+      lutId: string;
+      skinProtection: number;
     };
 
 export interface BatchJobRequest {
@@ -561,6 +604,13 @@ export interface SnapshotCaptureResult {
   printError: string | null;
 }
 
+export interface PhotoCullState {
+  rating: number; // 0..5
+  rejected: boolean;
+}
+
+export type CullFilterMode = "all" | "rated_3_plus" | "hide_rejected";
+
 export type EventGradePreset =
   | {
       mode: "adaptive";
@@ -573,7 +623,27 @@ export type EventGradePreset =
       colorMatch: number;
       toneMatch: number;
       skinProtection: number;
+    }
+  | {
+      mode: "custom_lut";
+      lutId: string;
+      skinProtection: number;
     };
+
+export interface CustomLutMeta {
+  id: string;
+  name: string;
+  originalSize: number;
+  createdAt: string;
+}
+
+export interface CustomPreset {
+  id: string;
+  name: string;
+  grade: EventGradePreset;
+  fineTune: FineTuneParams;
+  createdAt: string;
+}
 
 export interface EventSession {
   id: string;
@@ -587,6 +657,7 @@ export interface EventSession {
   qrUrlTemplate: string;
   selectedPrinter: string;
   printCount: number;
+  photoCull?: Record<string, PhotoCullState>;
   createdAt: string;
 }
 

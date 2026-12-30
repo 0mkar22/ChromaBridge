@@ -1,9 +1,20 @@
 import type { FineTuneParams } from "../types/chroma";
 
+export interface GlCropOverride {
+  /** Normalized `[x, y, width, height]` inside post-quarter-turn straightened `[0, 1]^2` space */
+  rect: [number, number, number, number];
+  /** Horizon straighten angle in degrees (`-15..+15`) */
+  straightenDeg: number;
+}
+
 const VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
 uniform int u_mirror;
 uniform int u_rotation;
+uniform vec4 u_cropRect;
+uniform float u_straightenRad;
+uniform float u_straightenScale;
+uniform float u_postRotAspect;
 out vec2 v_screenUv;
 out vec2 v_texUv;
 
@@ -13,22 +24,39 @@ void main() {
   v_screenUv = vec2(su, sv);
 
   float mu = u_mirror == 1 ? (1.0 - su) : su;
+
+  // 1. Map screen UV into normalized crop rectangle [x, y, w, h]
+  float cu = u_cropRect.x + mu * u_cropRect.z;
+  float cv = u_cropRect.y + sv * u_cropRect.w;
+
+  // 2. Map straightened space back to un-tilted post-quarter-turn space (1:1 with Rust crop.rs)
+  if (abs(u_straightenRad) > 0.00001) {
+    float du = cu - 0.5;
+    float dv = cv - 0.5;
+    float cosT = cos(u_straightenRad);
+    float sinT = sin(u_straightenRad);
+    float a = max(u_postRotAspect, 0.01);
+    float s = max(u_straightenScale, 1.0);
+    cu = 0.5 + (du * cosT + dv * (1.0 / a) * sinT) / s;
+    cv = 0.5 + (-du * a * sinT + dv * cosT) / s;
+  }
+
+  // 3. Map post-quarter-turn UV back to source texture UV
   if (u_rotation == 90) {
-    v_texUv = vec2(sv, 1.0 - mu);
+    v_texUv = vec2(cv, 1.0 - cu);
   } else if (u_rotation == 180) {
-    v_texUv = vec2(1.0 - mu, 1.0 - sv);
+    v_texUv = vec2(1.0 - cu, 1.0 - cv);
   } else if (u_rotation == 270) {
-    v_texUv = vec2(1.0 - sv, mu);
+    v_texUv = vec2(1.0 - cv, cu);
   } else {
-    v_texUv = vec2(mu, sv);
+    v_texUv = vec2(cu, cv);
   }
 
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 `;
 
-// Mirrors Rust `apply_fine_tune_rgb` + `apply_luminance_unsharp_mask_f32` 1:1
-// so 60 FPS WebGL2 preview matches 33x33x33 .cube & full-resolution exports
+// Mirrors Rust `apply_fine_tune_rgb` + `apply_skin_smoothing_f32` + `apply_luminance_unsharp_mask_f32` 1:1
 const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 precision highp sampler3D;
@@ -50,11 +78,61 @@ uniform float u_tint;
 uniform float u_brightness;
 uniform float u_contrast;
 uniform float u_vibrance;
+uniform float u_skinSmoothing;
 uniform float u_sharpness;
 uniform float u_shadowHue;
 uniform float u_shadowSat;
 uniform float u_highlightHue;
 uniform float u_highlightSat;
+
+float srgbToLinearCh(float c) {
+  float v = clamp(c, 0.0, 1.0);
+  return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4);
+}
+
+float labF(float t) {
+  const float DELTA = 6.0 / 29.0;
+  const float DELTA3 = DELTA * DELTA * DELTA;
+  return t > DELTA3 ? pow(t, 1.0 / 3.0) : (t / (3.0 * DELTA * DELTA) + 4.0 / 29.0);
+}
+
+// Exact GLSL port of Rust srgb_to_lab + skin_tone_weight across Fitzpatrick types I-VI
+float skinToneWeight(vec3 rgb) {
+  float lr = srgbToLinearCh(rgb.r);
+  float lg = srgbToLinearCh(rgb.g);
+  float lb = srgbToLinearCh(rgb.b);
+
+  float x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+  float y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
+  float z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+
+  float fx = labF(x);
+  float fy = labF(y);
+  float fz = labF(z);
+
+  float l = clamp(116.0 * fy - 16.0, 0.0, 100.0);
+  float a = 500.0 * (fx - fy);
+  float bVal = 200.0 * (fy - fz);
+
+  if (l < 16.0 || l > 93.0 || a <= 0.5 || bVal <= 1.0) {
+    return 0.0;
+  }
+  float chroma = sqrt(a * a + bVal * bVal);
+  if (chroma < 4.0 || chroma > 54.0) {
+    return 0.0;
+  }
+
+  float hue = atan(bVal, a);
+  float hueDiff = (hue - 0.84) / 0.26;
+  float chromaDiff = (chroma - 21.0) / 14.5;
+
+  float lWeight = l < 26.0
+    ? clamp((l - 16.0) / 10.0, 0.0, 1.0)
+    : (l > 82.0 ? clamp((93.0 - l) / 11.0, 0.0, 1.0) : 1.0);
+
+  float ellipse = exp(-0.5 * (hueDiff * hueDiff + 0.65 * chromaDiff * chromaDiff));
+  return clamp(ellipse * lWeight, 0.0, 1.0);
+}
 
 vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   vec3 c = clamp(baseRgb, 0.0, 1.0);
@@ -71,7 +149,6 @@ vec3 applyFineTune(vec3 baseRgb, vec3 origRgb) {
   if (abs(bright) > 0.0001) {
     float gamma = exp(-bright * 0.42);
     vec3 vc = clamp(c, 0.0, 1.0);
-    // Guard base >= 1e-5 so D3D11/ANGLE exp2(gamma * log2(x)) never produces NaN at 0
     c = clamp(pow(max(vc, vec3(0.00001)), vec3(gamma)) + bright * 0.12 * (1.0 - vc * 0.55), 0.0, 1.0);
   }
 
@@ -136,8 +213,49 @@ void main() {
   }
 
   vec3 finalRgb = evalGradedRgb(v_texUv);
+  float skinW = 0.0;
 
-  // Spatial Post-LUT Luminance Unsharp Mask (3x3 Gaussian-weighted with soft noise coring)
+  // 1. Spatial Post-LUT Skin-Masked Bilateral Surface Smoothing (preserves eyes, hair & eyelashes)
+  if (u_skinSmoothing > 0.5 && u_intensity > 0.001) {
+    skinW = skinToneWeight(finalRgb);
+    if (skinW > 0.02) {
+      float smoothNorm = clamp(u_skinSmoothing / 100.0, 0.0, 1.0);
+      float sigmaR = 0.042 + 0.022 * smoothNorm;
+      float invTwoSigmaR2 = 1.0 / (2.0 * sigmaR * sigmaR);
+      float centerY = dot(finalRgb, vec3(0.2126, 0.7152, 0.0722));
+      vec2 stepB = u_texelSize * 1.45;
+
+      vec2 offsets[12] = vec2[12](
+        vec2(-stepB.x, 0.0), vec2(stepB.x, 0.0), vec2(0.0, -stepB.y), vec2(0.0, stepB.y),
+        vec2(-stepB.x, -stepB.y), vec2(stepB.x, -stepB.y), vec2(-stepB.x, stepB.y), vec2(stepB.x, stepB.y),
+        vec2(-2.0 * stepB.x, 0.0), vec2(2.0 * stepB.x, 0.0), vec2(0.0, -2.0 * stepB.y), vec2(0.0, 2.0 * stepB.y)
+      );
+      float spatialW[12] = float[12](
+        0.82, 0.82, 0.82, 0.82,
+        0.67, 0.67, 0.67, 0.67,
+        0.38, 0.38, 0.38, 0.38
+      );
+
+      vec3 accRgb = finalRgb;
+      float sumW = 1.0;
+      for (int i = 0; i < 12; i++) {
+        vec3 sRgb = evalGradedRgb(v_texUv + offsets[i]);
+        float sY = dot(sRgb, vec3(0.2126, 0.7152, 0.0722));
+        float dY = sY - centerY;
+        float rangeW = exp(-(dY * dY) * invTwoSigmaR2);
+        float wTap = spatialW[i] * rangeW;
+        accRgb += sRgb * wTap;
+        sumW += wTap;
+      }
+
+      float strength = smoothNorm * 0.82 * clamp(u_intensity, 0.0, 1.0);
+      float skinMask = clamp(skinW * 1.35, 0.0, 1.0);
+      float blend = clamp(strength * skinMask, 0.0, 0.85);
+      finalRgb = clamp(mix(finalRgb, accRgb / sumW, blend), 0.0, 1.0);
+    }
+  }
+
+  // 2. Spatial Post-LUT Luminance Unsharp Mask (3x3 Gaussian-weighted with soft noise coring)
   if (u_sharpness > 0.5 && u_intensity > 0.001) {
     vec2 stepUv = u_texelSize * 1.2;
     float centerY = dot(finalRgb, vec3(0.2126, 0.7152, 0.0722));
@@ -160,6 +278,9 @@ void main() {
     float detail = centerY - blurY;
     float core = smoothstep(0.004, 0.014, abs(detail));
     float amount = clamp(u_sharpness / 100.0, 0.0, 1.0) * 1.35 * clamp(u_intensity, 0.0, 1.0);
+    if (skinW > 0.02 && u_skinSmoothing > 0.5) {
+      amount *= (1.0 - 0.5 * skinW * clamp(u_skinSmoothing / 100.0, 0.0, 1.0));
+    }
     float deltaY = detail * core * amount;
     finalRgb = clamp(finalRgb + vec3(deltaY), 0.0, 1.0);
   }
@@ -167,6 +288,16 @@ void main() {
   outColor = vec4(finalRgb, 1.0);
 }
 `;
+
+export function computeStraightenAutoScale(
+  straightenDeg: number,
+  aspectWOverH: number
+): number {
+  const rad = (straightenDeg * Math.PI) / 180;
+  const a = Math.max(0.01, aspectWOverH);
+  const maxAspect = Math.max(a, 1 / a);
+  return Math.max(1.0, Math.abs(Math.cos(rad)) + Math.abs(Math.sin(rad)) * maxAspect);
+}
 
 function extractTexDimensions(source: TexImageSource): { w: number; h: number } {
   if ("videoWidth" in source && source.videoWidth > 0) {
@@ -301,6 +432,10 @@ export class WebGlLutRenderer {
       "u_holdBefore",
       "u_mirror",
       "u_rotation",
+      "u_cropRect",
+      "u_straightenRad",
+      "u_straightenScale",
+      "u_postRotAspect",
       "u_texelSize",
       "u_intensity",
       "u_temp",
@@ -308,6 +443,7 @@ export class WebGlLutRenderer {
       "u_brightness",
       "u_contrast",
       "u_vibrance",
+      "u_skinSmoothing",
       "u_sharpness",
       "u_shadowHue",
       "u_shadowSat",
@@ -422,11 +558,23 @@ export class WebGlLutRenderer {
     holdBefore: boolean,
     fineTune: FineTuneParams,
     mirror = false,
-    rotationDeg = 0
+    rotationDeg = 0,
+    cropOverride?: GlCropOverride
   ): void {
     if (!this.hasImage) return;
     const { gl } = this;
     const normRot = ((rotationDeg % 360) + 360) % 360;
+    const postRotW = normRot === 90 || normRot === 270 ? this.sourceH : this.sourceW;
+    const postRotH = normRot === 90 || normRot === 270 ? this.sourceW : this.sourceH;
+    const postRotAspect = postRotW / Math.max(1, postRotH);
+
+    const rect = cropOverride?.rect ?? [0, 0, 1, 1];
+    const straightenDeg = cropOverride?.straightenDeg ?? 0;
+    const straightenRad = (straightenDeg * Math.PI) / 180;
+    const straightenScale = computeStraightenAutoScale(
+      straightenDeg,
+      postRotAspect
+    );
 
     gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
     gl.useProgram(this.program);
@@ -444,6 +592,16 @@ export class WebGlLutRenderer {
     gl.uniform1i(this.uniforms.u_holdBefore, holdBefore ? 1 : 0);
     gl.uniform1i(this.uniforms.u_mirror, mirror ? 1 : 0);
     gl.uniform1i(this.uniforms.u_rotation, normRot);
+    gl.uniform4f(
+      this.uniforms.u_cropRect,
+      rect[0],
+      rect[1],
+      rect[2],
+      rect[3]
+    );
+    gl.uniform1f(this.uniforms.u_straightenRad, straightenRad);
+    gl.uniform1f(this.uniforms.u_straightenScale, straightenScale);
+    gl.uniform1f(this.uniforms.u_postRotAspect, postRotAspect);
     gl.uniform2f(
       this.uniforms.u_texelSize,
       1.0 / this.sourceW,
@@ -456,6 +614,7 @@ export class WebGlLutRenderer {
     gl.uniform1f(this.uniforms.u_brightness, fineTune.brightness ?? 0);
     gl.uniform1f(this.uniforms.u_contrast, fineTune.contrast);
     gl.uniform1f(this.uniforms.u_vibrance, fineTune.vibrance);
+    gl.uniform1f(this.uniforms.u_skinSmoothing, fineTune.skinSmoothing ?? 0);
     gl.uniform1f(this.uniforms.u_sharpness, fineTune.sharpness ?? 0);
     gl.uniform1f(this.uniforms.u_shadowHue, fineTune.shadowHue);
     gl.uniform1f(this.uniforms.u_shadowSat, fineTune.shadowSat);
