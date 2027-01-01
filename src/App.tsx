@@ -5,7 +5,15 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Download, ImageDown, Printer, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ImageDown,
+  Printer,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { chromaApi } from "./lib/tauriClient";
 import {
   computeCenteredPresetCropBox,
@@ -28,6 +36,7 @@ import { PrintModal } from "./components/PrintModal";
 import { PrintPreviewModal } from "./components/PrintPreviewModal";
 import { PrintQueueDrawer } from "./components/PrintQueueDrawer";
 import { GuestDeliveryDrawer } from "./components/GuestDeliveryDrawer";
+import { EventQrCardModal } from "./components/EventQrCardModal";
 import { PhotoBoothOverlayHud } from "./components/PhotoBoothOverlayHud";
 import { SettingsModal } from "./components/SettingsModal";
 import { EventSessionModal } from "./components/EventSessionModal";
@@ -74,6 +83,7 @@ import {
   type PrintQueueSnapshot,
   type ReferenceAnalysisPayload,
   type SavedLookMeta,
+  type SessionSnapshotRecord,
   type TetherCameraInfo,
   type TetherSessionStatus,
   type WorkspaceTab,
@@ -152,6 +162,45 @@ function statusDriveFallbackUrl(
   return st?.activeEventDriveFolderUrl ?? null;
 }
 
+function serializeSnapshotsForSession(
+  items: LiveFilmstripItem[]
+): SessionSnapshotRecord[] {
+  return items.slice(0, 60).map((it) => ({
+    shotIndex: it.shotIndex,
+    sourcePath: it.sourcePath,
+    fileName: it.fileName,
+    isRaw: it.isRaw,
+    thumbDataUrl: it.thumbDataUrl,
+    status: it.status,
+    savedPath: it.savedPath,
+    cleanPath: it.cleanPath,
+    printed: it.printed,
+  }));
+}
+
+function restoreFilmstripFromSession(
+  records?: SessionSnapshotRecord[]
+): LiveFilmstripItem[] {
+  if (!records || records.length === 0) return [];
+  return records.map((rec) => ({
+    shotIndex: rec.shotIndex,
+    sourcePath: rec.sourcePath,
+    fileName: rec.fileName,
+    isRaw: rec.isRaw,
+    thumbDataUrl: rec.thumbDataUrl,
+    imagePayload: null,
+    status:
+      rec.status === "saved"
+        ? "saved"
+        : rec.status === "saving"
+        ? "saving"
+        : "pending",
+    savedPath: rec.savedPath,
+    cleanPath: rec.cleanPath,
+    printed: rec.printed,
+  }));
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("edit");
   const [filmstripCollapsed, setFilmstripCollapsed] = useState<boolean>(false);
@@ -205,8 +254,10 @@ export const App: React.FC = () => {
   >([]);
   boothCapturedPosesRef.current = boothCapturedPoses;
 
-  // Phase 12: Guest Delivery (Google Drive v3, Offline Wi-Fi & Live Wall)
+  // Phase 12 & 13: Guest Delivery (Google Drive v3, Offline Wi-Fi, Event QR Card & Live Wall)
   const [guestDeliveryOpen, setGuestDeliveryOpen] = useState<boolean>(false);
+  const [showEventQrCardModal, setShowEventQrCardModal] =
+    useState<boolean>(false);
   const [deliveryStatus, setDeliveryStatus] =
     useState<GuestDeliveryStatusPayload | null>(null);
   const [liveWallOpen, setLiveWallOpen] = useState<boolean>(false);
@@ -388,19 +439,22 @@ export const App: React.FC = () => {
   const [busyApplying, setBusyApplying] = useState(false);
   const [busyAi, setBusyAi] = useState(false);
   const [isDragHovering, setIsDragHovering] = useState(false);
-  const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(
-    null
-  );
+  const [toasts, setToasts] = useState<
+    Array<{ id: number; text: string; isError: boolean }>
+  >([]);
+  const toastSeqRef = useRef<number>(0);
 
-  const showToast = useCallback((text: string, isError = false) => {
-    setToast({ text, isError });
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4400);
-    return () => clearTimeout(t);
-  }, [toast]);
+  const showToast = useCallback((text: string, isError = false) => {
+    const id = ++toastSeqRef.current;
+    setToasts((prev) => [...prev.slice(-2), { id, text, isError }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4600);
+  }, []);
 
   const activePhotoKey =
     localSourcePath ?? loadedImage?.sourcePath ?? loadedImage?.sourceLabel ?? "";
@@ -524,9 +578,9 @@ export const App: React.FC = () => {
     chromaApi.updateEventSession(nextSession).catch(() => {});
   }, []);
 
-  // Restore full Event Session state in one click
+  // Restore full Event Session state (and isolated session snapshots / counter) in one click
   const applyEventSessionToWorkspace = useCallback(
-    async (session: EventSession) => {
+    async (session: EventSession, isBrandNew = false) => {
       restoringSessionRef.current = true;
       try {
         setActiveEventSession(session);
@@ -536,6 +590,42 @@ export const App: React.FC = () => {
         setFineTune(session.fineTuneState);
         setPhotoCullMap(session.photoCull ?? {});
         setActiveCustomPresetId(null);
+
+        // Session Snapshot & Viewport Isolation:
+        // - New Event starts completely clean (`Captured Snapshots (0)`, counter -> 0 / next #001)
+        // - Switching existing events restores only that session's snapshots & highest shot counter
+        const restoredStrip = isBrandNew
+          ? []
+          : restoreFilmstripFromSession(session.capturedSnapshots);
+        const highestShot = restoredStrip.reduce(
+          (maxIdx, item) => Math.max(maxIdx, item.shotIndex),
+          0
+        );
+        const restoredCounter = isBrandNew
+          ? 0
+          : Math.max(session.shotCounter ?? 0, highestShot);
+
+        setLiveFilmstrip(restoredStrip);
+        setSnapshotCounter(restoredCounter);
+        setActiveLiveShotIndex(null);
+        setLoadedImage(null);
+        setLocalSourcePath(null);
+        setProposals([]);
+        setAiRefinement(null);
+        setInspectingStillWhileLive(false);
+        setLiveStatus((prev) => ({ ...prev, shotsCaptured: restoredCounter }));
+        setTetherSession((prev) =>
+          prev.connected
+            ? { ...prev, shotsCaptured: restoredCounter }
+            : prev
+        );
+        chromaApi
+          .resetLiveSessionRuntime(restoredCounter, true)
+          .catch(() => {});
+        chromaApi
+          .getGuestDeliveryStatus()
+          .then(setDeliveryStatus)
+          .catch(() => {});
 
         if (session.selectedPrinter) {
           setLiveAutoPrintJob((prev) => ({
@@ -755,13 +845,42 @@ export const App: React.FC = () => {
   ]);
 
   const effectivePreviewQrTemplate = useMemo(() => {
-    const qrSrc = deliveryStatus?.config.qrSource ?? "manual_template";
+    const qrSrc = deliveryStatus?.config.qrSource ?? "google_drive";
     if (qrSrc === "google_drive") {
-      return (
-        activeEventSession?.driveFolderUrl ||
-        statusDriveFallbackUrl(deliveryStatus) ||
-        "https://drive.google.com/file/d/chromabridge_instant_qr/view"
-      );
+      const linkMode = deliveryStatus?.config.gdriveLinkMode ?? "file_view";
+      if (linkMode === "event_folder") {
+        return (
+          activeEventSession?.driveFolderUrl ||
+          statusDriveFallbackUrl(deliveryStatus) ||
+          "https://drive.google.com/drive/folders/event_album_preview"
+        );
+      }
+
+      // Per-photo direct link preview: check if active inspected photo already has a claimed Drive fileId
+      const jobs = deliveryStatus?.gdrive.jobs ?? [];
+      let matchedId: string | null = null;
+      let matchedUrl: string | null = null;
+      if (activePhotoKey) {
+        for (let i = jobs.length - 1; i >= 0; i--) {
+          const j = jobs[i];
+          if (j.sourceKey === activePhotoKey || j.filePath === activePhotoKey) {
+            matchedId = j.targetFileId;
+            matchedUrl = j.webUrl;
+            break;
+          }
+        }
+      }
+      if (linkMode === "direct_download") {
+        return `https://drive.google.com/uc?export=download&id=${
+          matchedId || "1PhotoDirectPreviewId"
+        }`;
+      }
+      if (matchedUrl && !matchedUrl.includes("/drive/folders/")) {
+        return matchedUrl;
+      }
+      return `https://drive.google.com/file/d/${
+        matchedId || "1PhotoDirectPreviewId"
+      }/view`;
     }
     if (qrSrc === "local_wifi") {
       const base =
@@ -771,6 +890,7 @@ export const App: React.FC = () => {
     return overlayConfig.qrUrlTemplate;
   }, [
     deliveryStatus,
+    activePhotoKey,
     activeEventSession?.driveFolderUrl,
     overlayConfig.qrUrlTemplate,
   ]);
@@ -1011,7 +1131,7 @@ export const App: React.FC = () => {
     [activeCustomPresetId]
   );
 
-  // Debounced auto-sync of workspace tweaks & culling flags into the active Event Session
+  // Debounced auto-sync of workspace tweaks, culling flags & session snapshots into the active Event Session
   useEffect(() => {
     const cur = activeEventSessionRef.current;
     if (!cur || restoringSessionRef.current) return;
@@ -1019,6 +1139,10 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(() => {
       const latest = activeEventSessionRef.current;
       if (!latest || restoringSessionRef.current) return;
+      const highestShot = liveFilmstrip.reduce(
+        (m, it) => Math.max(m, it.shotIndex),
+        0
+      );
       const nextSession: EventSession = {
         ...latest,
         outputFolder: liveOutputDir.trim(),
@@ -1030,6 +1154,8 @@ export const App: React.FC = () => {
         selectedPrinter:
           liveAutoPrintJob.printerName.trim() || latest.selectedPrinter,
         photoCull: photoCullMap,
+        capturedSnapshots: serializeSnapshotsForSession(liveFilmstrip),
+        shotCounter: Math.max(snapshotCounter, highestShot),
       };
       activeEventSessionRef.current = nextSession;
       setActiveEventSession(nextSession);
@@ -1049,22 +1175,75 @@ export const App: React.FC = () => {
     overlayConfig.qrUrlTemplate,
     liveAutoPrintJob.printerName,
     photoCullMap,
+    liveFilmstrip,
+    snapshotCounter,
+  ]);
+
+  const flushOutgoingSessionSnapshots = useCallback(async () => {
+    const outgoing = activeEventSessionRef.current;
+    if (!outgoing || restoringSessionRef.current) return;
+    const highestShot = liveFilmstrip.reduce(
+      (m, it) => Math.max(m, it.shotIndex),
+      0
+    );
+    const snapshot: EventSession = {
+      ...outgoing,
+      outputFolder: liveOutputDir.trim(),
+      hotFolder: liveWatchDir.trim(),
+      activeGradePreset: currentEventGradePreset,
+      fineTuneState: fineTune,
+      overlayPresetId: activeOverlayPresetId,
+      qrUrlTemplate: overlayConfig.qrUrlTemplate.trim(),
+      selectedPrinter:
+        liveAutoPrintJob.printerName.trim() || outgoing.selectedPrinter,
+      photoCull: photoCullMap,
+      capturedSnapshots: serializeSnapshotsForSession(liveFilmstrip),
+      shotCounter: Math.max(snapshotCounter, highestShot),
+    };
+    setEventSessions((prev) =>
+      prev.map((s) => (s.id === snapshot.id ? snapshot : s))
+    );
+    await chromaApi.updateEventSession(snapshot).catch(() => {});
+  }, [
+    liveFilmstrip,
+    snapshotCounter,
+    liveOutputDir,
+    liveWatchDir,
+    currentEventGradePreset,
+    fineTune,
+    activeOverlayPresetId,
+    overlayConfig.qrUrlTemplate,
+    liveAutoPrintJob.printerName,
+    photoCullMap,
   ]);
 
   const handleCreateEventSession = async (req: CreateEventSessionRequest) => {
+    await flushOutgoingSessionSnapshots();
     const created = await chromaApi.createEventSession(req);
     setEventSessions((prev) => [
       created,
       ...prev.filter((s) => s.id !== created.id),
     ]);
-    await applyEventSessionToWorkspace(created);
-    showToast(`Activated event workspace "${created.name}"`);
+    await applyEventSessionToWorkspace(created, true);
+    showToast(`Created "${created.name}" — ready for shot #001`);
   };
 
   const handleSwitchEventSession = async (id: string | null) => {
+    await flushOutgoingSessionSnapshots();
     if (!id) {
       setActiveEventSession(null);
       activeEventSessionRef.current = null;
+      setLiveFilmstrip([]);
+      setSnapshotCounter(0);
+      setActiveLiveShotIndex(null);
+      setLoadedImage(null);
+      setLocalSourcePath(null);
+      setInspectingStillWhileLive(false);
+      chromaApi.resetLiveSessionRuntime(0, true).catch(() => {});
+      chromaApi
+        .getGuestDeliveryStatus()
+        .then(setDeliveryStatus)
+        .catch(() => {});
       const nextSettings: AppSettings = {
         ...settings,
         lastEventSessionId: null,
@@ -1079,7 +1258,7 @@ export const App: React.FC = () => {
       setEventSessions((prev) =>
         prev.map((s) => (s.id === loaded.id ? loaded : s))
       );
-      await applyEventSessionToWorkspace(loaded);
+      await applyEventSessionToWorkspace(loaded, false);
       showToast(`Switched to "${loaded.name}"`);
     } catch (err) {
       showToast(String(err), true);
@@ -1556,6 +1735,18 @@ export const App: React.FC = () => {
     );
 
     track(
+      chromaApi.onLiveWallClosed(() => {
+        setLiveWallOpen(false);
+      })
+    );
+
+    track(
+      chromaApi.onGDriveQrFallbackWarning((msg) => {
+        showToast(msg, true);
+      })
+    );
+
+    track(
       chromaApi.onPrintJobCompleted((ev) => {
         if (ev.updatedSession) {
           activeEventSessionRef.current = ev.updatedSession;
@@ -1957,16 +2148,56 @@ export const App: React.FC = () => {
   const handleSelectLiveShot = useCallback(
     async (item: LiveFilmstripItem) => {
       setActiveLiveShotIndex(item.shotIndex);
-      setLoadedImage(item.imagePayload);
-      setLocalSourcePath(item.sourcePath);
-      setProposals(item.imagePayload.proposals);
       if (activeFeedSelection || tetherSession.connected) {
         setInspectingStillWhileLive(true);
       }
-      chromaApi.loadLocalImage(item.sourcePath).catch(() => {});
+      if (item.imagePayload) {
+        setLoadedImage(item.imagePayload);
+        setLocalSourcePath(item.sourcePath);
+        setProposals(item.imagePayload.proposals);
+        chromaApi.loadLocalImage(item.sourcePath).catch(() => {});
+        return;
+      }
+
+      // Hydrate restored session snapshot from disk (`sourcePath` or fallback `savedPath`)
+      const candidates = [item.sourcePath, item.savedPath].filter(
+        (p): p is string => Boolean(p && p.trim())
+      );
+      for (const pathCandidate of candidates) {
+        try {
+          const payload = await chromaApi.loadLocalImage(pathCandidate);
+          setLoadedImage(payload);
+          setLocalSourcePath(pathCandidate);
+          setProposals(payload.proposals);
+          setLiveFilmstrip((prev) =>
+            prev.map((it) =>
+              it.shotIndex === item.shotIndex
+                ? { ...it, imagePayload: payload }
+                : it
+            )
+          );
+          return;
+        } catch {
+          // Try next candidate path
+        }
+      }
+      showToast(
+        `Original file for #${String(item.shotIndex).padStart(
+          3,
+          "0"
+        )} is no longer on disk.`,
+        true
+      );
     },
-    [activeFeedSelection, tetherSession.connected]
+    [activeFeedSelection, tetherSession.connected, showToast]
   );
+
+  const handleClearLiveFilmstrip = useCallback(() => {
+    setLiveFilmstrip([]);
+    setActiveLiveShotIndex(null);
+    setInspectingStillWhileLive(false);
+    showToast("Cleared Captured Snapshots view (saved files on disk kept)");
+  }, [showToast]);
 
   // Direct USB PTP Camera Tethering handlers
   const handleConnectTetherCamera = async (cam: TetherCameraInfo) => {
@@ -2790,6 +3021,7 @@ export const App: React.FC = () => {
 
     const hasBlockingFormModal =
       showNewEventModal ||
+      showEventQrCardModal ||
       showSettings ||
       printModalTarget.open ||
       Boolean(inAppPrintPreview);
@@ -2933,6 +3165,7 @@ export const App: React.FC = () => {
     };
   }, [
     showNewEventModal,
+    showEventQrCardModal,
     showSettings,
     printModalTarget.open,
     inAppPrintPreview,
@@ -2980,6 +3213,8 @@ export const App: React.FC = () => {
         guestDeliveryOpen={guestDeliveryOpen}
         wifiRunning={Boolean(deliveryStatus?.wifi.running)}
         gdriveConnected={Boolean(deliveryStatus?.gdrive.connected)}
+        gdriveEmail={deliveryStatus?.gdrive.email ?? ""}
+        gdriveAutoUpload={Boolean(deliveryStatus?.config.gdriveAutoUpload)}
         gdriveCounts={gdriveCounts}
         onToggleGuestDelivery={() => {
           setPrintQueueOpen(false);
@@ -3046,6 +3281,7 @@ export const App: React.FC = () => {
               onSelectLiveShot={handleSelectLiveShot}
               onSaveLiveShot={handleSaveLivePendingShot}
               onQuickPrintLiveShot={handleQuickPrintLiveShot}
+              onClearLiveFilmstrip={handleClearLiveFilmstrip}
               filmstripCollapsed={filmstripCollapsed}
               onToggleFilmstripCollapsed={() =>
                 setFilmstripCollapsed((c) => !c)
@@ -3092,6 +3328,7 @@ export const App: React.FC = () => {
               onSelectLiveShot={handleSelectLiveShot}
               onSaveLiveShot={handleSaveLivePendingShot}
               onQuickPrintLiveShot={handleQuickPrintLiveShot}
+              onClearLiveFilmstrip={handleClearLiveFilmstrip}
               filmstripCollapsed={filmstripCollapsed}
               onToggleFilmstripCollapsed={() =>
                 setFilmstripCollapsed((c) => !c)
@@ -3175,6 +3412,7 @@ export const App: React.FC = () => {
               onSelectLiveShot={handleSelectLiveShot}
               onSaveLiveShot={handleSaveLivePendingShot}
               onQuickPrintLiveShot={handleQuickPrintLiveShot}
+              onClearLiveFilmstrip={handleClearLiveFilmstrip}
               gdriveJobsBySource={gdriveJobsBySource}
               gdrivePendingCount={gdrivePendingCount}
               onRetryGDriveUpload={(key) =>
@@ -3192,23 +3430,34 @@ export const App: React.FC = () => {
             />
           )}
 
-          {/* Toast Feedback Strip at Bottom of Center Stage */}
-          {toast && (
-            <div
-              className={`px-3 py-1.5 text-[11px] border-t flex items-center justify-between gap-2 shrink-0 ${
-                toast.isError
-                  ? "bg-[#361b1d] border-[#6e2c30] text-[#ffb3b8]"
-                  : "bg-[#192a3d] border-[#294d73] text-[#bad9ff]"
-              }`}
-            >
-              <span className="truncate">{toast.text}</span>
-              <button
-                type="button"
-                onClick={() => setToast(null)}
-                className="text-[10.5px] opacity-80 hover:opacity-100 cursor-pointer"
-              >
-                Dismiss
-              </button>
+          {/* Unified Floating Bottom-Right Toast Stack */}
+          {toasts.length > 0 && (
+            <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-[380px] pointer-events-none">
+              {toasts.map((t) => (
+                <div
+                  key={t.id}
+                  className={`cb-toast-enter pointer-events-auto px-3.5 py-2.5 rounded-lg border shadow-[0_12px_32px_rgba(0,0,0,0.65)] flex items-start gap-2.5 text-[11.5px] leading-snug ${
+                    t.isError
+                      ? "bg-[#2e171a] border-[#783037] text-[#ffc4c9]"
+                      : "bg-[#1a2533] border-[#31557d] text-[#d6e9ff]"
+                  }`}
+                >
+                  {t.isError ? (
+                    <AlertTriangle className="w-4 h-4 text-[#ff8b94] shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-[#75b8ff] shrink-0 mt-0.5" />
+                  )}
+                  <span className="flex-1 break-words">{t.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => dismissToast(t.id)}
+                    aria-label="Dismiss notification"
+                    className="p-0.5 rounded hover:bg-white/10 text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -3438,6 +3687,15 @@ export const App: React.FC = () => {
             open={overlayOpen}
             onToggleOpen={() => setOverlayOpen((o) => !o)}
             config={overlayConfig}
+            activeQrBadge={
+              overlayConfig.enableQr && Boolean(effectivePreviewQrTemplate.trim())
+                ? deliveryStatus?.config.qrSource === "google_drive"
+                  ? "Drive QR"
+                  : deliveryStatus?.config.qrSource === "local_wifi"
+                  ? "Wi-Fi QR"
+                  : "QR"
+                : null
+            }
             assets={overlayAssets}
             presets={overlayPresets}
             activePresetId={activeOverlayPresetId}
@@ -3588,8 +3846,31 @@ export const App: React.FC = () => {
             prev.enableQr ? prev : { ...prev, enableQr: true }
           )
         }
+        onOpenEventQrCardModal={() => setShowEventQrCardModal(true)}
         onToggleLiveWall={() => void handleToggleLiveWallWindow()}
         onClose={() => setGuestDeliveryOpen(false)}
+        onStatusToast={showToast}
+      />
+
+      <EventQrCardModal
+        open={showEventQrCardModal}
+        folderUrl={
+          deliveryStatus?.activeEventDriveFolderUrl ||
+          activeEventSession?.driveFolderUrl ||
+          (deliveryStatus?.activeEventDriveFolderId
+            ? `https://drive.google.com/drive/folders/${deliveryStatus.activeEventDriveFolderId}`
+            : "")
+        }
+        defaultHeadline={activeEventSession?.name || "Event Photo Gallery"}
+        defaultFooterNote={
+          activeEventSession?.date || new Date().toISOString().slice(0, 10)
+        }
+        outputFolder={liveOutputDir}
+        defaultLogoPath={overlayConfig.logoPath}
+        defaultPrinterName={
+          liveAutoPrintJob.printerName || settings.lastPrinterName
+        }
+        onClose={() => setShowEventQrCardModal(false)}
         onStatusToast={showToast}
       />
 

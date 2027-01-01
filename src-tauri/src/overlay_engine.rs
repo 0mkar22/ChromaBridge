@@ -167,6 +167,32 @@ pub struct QrPreviewPayload {
     pub card_px: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrBooleanMatrix {
+    pub size: usize,
+    pub modules: Vec<bool>,
+}
+
+/// Encodes a URL into a raw boolean QR matrix (`true` = dark module, `false` = light module)
+/// so high-res 300-DPI canvas renderers (`EventQrCardModal`) can stamp exact integer
+/// nearest-neighbor module blocks with zero anti-aliasing blur.
+pub fn encode_qr_boolean_matrix(url: &str, ec_level: QrEcLevel) -> Result<QrBooleanMatrix, String> {
+    let clean = url.trim();
+    if clean.is_empty() {
+        return Err("QR URL cannot be empty.".to_string());
+    }
+    let qr = QrCode::with_error_correction_level(clean.as_bytes(), ec_level.to_qrcode_ec())
+        .map_err(|e| format!("Failed generating QR matrix: {e}"))?;
+    let size = qr.width();
+    let modules = qr
+        .to_colors()
+        .into_iter()
+        .map(|c| c == QrColor::Dark)
+        .collect();
+    Ok(QrBooleanMatrix { size, modules })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayPresetRecord {
@@ -1005,5 +1031,20 @@ mod tests {
             composite_overlays_post_lut(&port_img, &cache, "shot_b.jpg", 2).unwrap();
         assert_eq!(out_port.get_pixel(5, 5).0, [20, 40, 220, 255]);
         assert_eq!(out_port.get_pixel(198, 298).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn test_encode_qr_boolean_matrix_dimensions_and_finder_corners() {
+        let mat = encode_qr_boolean_matrix(
+            "https://drive.google.com/drive/folders/1EventAlbumXYZ",
+            QrEcLevel::M,
+        )
+        .unwrap();
+        assert!(mat.size >= 21);
+        assert_eq!(mat.modules.len(), mat.size * mat.size);
+        // Top-left, top-right, and bottom-left QR finder pattern outer corner modules are always dark
+        assert!(mat.modules[0]);
+        assert!(mat.modules[mat.size - 1]);
+        assert!(mat.modules[(mat.size - 1) * mat.size]);
     }
 }

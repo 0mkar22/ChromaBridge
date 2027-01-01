@@ -193,17 +193,20 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[760px] h-[min(88vh,760px)] flex flex-col bg-[#1e1e1e] border border-[#3f3f3f] rounded-md shadow-[0_20px_56px_rgba(0,0,0,0.85)] overflow-hidden"
+        className="w-full max-w-[760px] h-[min(88vh,760px)] flex flex-col bg-[#1e1e23] border border-[#3d3d46] rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] overflow-hidden"
       >
         {/* Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-[#171717] border-b border-[#323232] shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#17171b] border-b border-[#303038] shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Printer className="w-4 h-4 text-[#6cb2ff] shrink-0" />
-            <h2 className="text-[13px] font-semibold text-[#f0f0f0] truncate">
+            <h2 className="text-[13px] font-semibold text-[#f0f0f4] truncate">
               Print Sheet Preview
             </h2>
             {hasPrinter && (
-              <span className="px-2 py-0.5 rounded bg-[#242424] border border-[#3a3a3a] text-[10.5px] text-[#cfcfcf] truncate max-w-[200px]">
+              <span
+                title={printJob.printerName}
+                className="px-2 py-0.5 rounded-md bg-[#24242b] border border-[#3a3a44] text-[10.5px] text-[#cfcfd6] truncate max-w-[220px]"
+              >
                 {printJob.printerName}
               </span>
             )}

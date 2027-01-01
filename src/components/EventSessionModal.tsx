@@ -1,5 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { Calendar, FolderOpen, Printer, QrCode, Sparkles, X } from "lucide-react";
+import {
+  Calendar,
+  FolderOpen,
+  Loader2,
+  Printer,
+  QrCode,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import type {
   AdaptiveStyle,
@@ -173,7 +181,7 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-[460px] bg-[#232323] border border-[#3c3c3c] rounded-md shadow-[0_18px_48px_rgba(0,0,0,0.72)] overflow-hidden"
+        className="w-full max-w-[468px] bg-[#222227] border border-[#3c3c45] rounded-xl shadow-[0_22px_54px_rgba(0,0,0,0.75)] overflow-hidden"
       >
         <div className="flex items-center justify-between px-4 py-3 bg-[#1c1c1c] border-b border-[#323232]">
           <h2 className="text-[13px] font-semibold text-[#f0f0f0]">
@@ -233,10 +241,11 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
             <div className="flex items-center gap-1.5">
               <input
                 type="text"
+                title={outputFolder || "Event Output Folder"}
                 value={outputFolder}
                 onChange={(e) => setOutputFolder(e.target.value)}
                 placeholder="Select folder for graded event photos..."
-                className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-[#161616] border border-[#3a3a3a] text-[#e6e6e6] placeholder-[#787878]"
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#151518] border border-[#383842] text-[#e6e6ec] placeholder-[#787882]"
               />
               <button
                 type="button"
@@ -262,10 +271,11 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
             <div className="flex items-center gap-1.5">
               <input
                 type="text"
+                title={hotFolder || "Incoming Camera Hot Folder"}
                 value={hotFolder}
                 onChange={(e) => setHotFolder(e.target.value)}
                 placeholder="Optional Wi-Fi / FTP / Tether incoming folder..."
-                className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-[#161616] border border-[#3a3a3a] text-[#e6e6e6] placeholder-[#787878]"
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#151518] border border-[#383842] text-[#e6e6ec] placeholder-[#787882]"
               />
               <button
                 type="button"
@@ -369,9 +379,10 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
               <span>Target Printer</span>
             </span>
             <select
+              title={selectedPrinter || "Select target printer"}
               value={selectedPrinter}
               onChange={(e) => setSelectedPrinter(e.target.value)}
-              className="w-full px-2.5 py-1.5 rounded bg-[#161616] border border-[#3a3a3a] text-[#f0f0f0]"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[#151518] border border-[#383842] text-[#f0f0f4]"
             >
               <option value="">Select printer later</option>
               {printers.map((p) => (
@@ -400,9 +411,10 @@ export const EventSessionModal: React.FC<EventSessionModalProps> = ({
           <button
             type="submit"
             disabled={submitting || !name.trim()}
-            className="px-4 py-1.5 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11.5px] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11.5px] cursor-pointer"
           >
-            {submitting ? "Creating..." : "Create & Activate Event"}
+            {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{submitting ? "Creating..." : "Create & Activate Event"}</span>
           </button>
         </div>
       </form>

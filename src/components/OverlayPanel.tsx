@@ -22,6 +22,7 @@ interface OverlayPanelProps {
   open: boolean;
   onToggleOpen: () => void;
   config: OverlayConfig;
+  activeQrBadge?: string | null;
   assets: OverlayVisualAssets;
   presets: OverlayPresetMeta[];
   activePresetId?: string | null;
@@ -76,6 +77,7 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({
   open,
   onToggleOpen,
   config,
+  activeQrBadge,
   assets,
   presets,
   activePresetId,
@@ -98,7 +100,10 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({
     Boolean(config.landscapeFramePath || config.portraitFramePath);
   const hasLogoActive = config.enableLogo && Boolean(config.logoPath);
   const hasQrActive =
-    config.enableQr && Boolean(config.qrUrlTemplate.trim());
+    activeQrBadge !== undefined
+      ? Boolean(activeQrBadge)
+      : config.enableQr && Boolean(config.qrUrlTemplate.trim());
+  const qrBadgeLabel = activeQrBadge || "QR";
 
   const insertToken = (token: string) => {
     const cur = config.qrUrlTemplate;
@@ -152,8 +157,8 @@ export const OverlayPanel: React.FC<OverlayPanelProps> = ({
             </span>
           )}
           {hasQrActive && (
-            <span className="px-1 rounded-xs bg-[#e68619]/25 border border-[#e68619]/60 text-[9.5px] text-[#f5be7d]">
-              QR
+            <span className="px-1.5 py-0.2 rounded bg-[#e68619]/22 border border-[#e68619]/55 text-[9.5px] font-medium text-[#f5be7d] shrink-0">
+              {qrBadgeLabel}
             </span>
           )}
         </div>

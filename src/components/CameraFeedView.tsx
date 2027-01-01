@@ -28,6 +28,7 @@ import {
   Save,
   Sparkles,
   SunMedium,
+  Trash2,
 } from "lucide-react";
 import { chromaApi } from "../lib/tauriClient";
 import { WebGlLutRenderer } from "../lib/webglLutRenderer";
@@ -95,6 +96,7 @@ interface CameraFeedViewProps {
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
+  onClearLiveFilmstrip?: () => void;
   filmstripCollapsed?: boolean;
   onToggleFilmstripCollapsed?: () => void;
   externalHoldBefore?: boolean;
@@ -276,6 +278,7 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
+  onClearLiveFilmstrip,
   filmstripCollapsed = false,
   onToggleFilmstripCollapsed,
   externalHoldBefore = false,
@@ -1369,100 +1372,130 @@ export const CameraFeedView: React.FC<CameraFeedViewProps> = ({
       </div>
 
       {/* Live Snapshots Filmstrip (Collapsible) */}
-      {liveFilmstrip.length > 0 && (
-        <div className="px-3 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1.5">
-          <div className="flex items-center justify-between text-[10.5px] text-[#a8a8a8]">
-            <button
-              type="button"
-              onClick={onToggleFilmstripCollapsed}
-              className="flex items-center gap-1.5 font-medium text-[#dfdfdf] hover:text-white tabular-nums cursor-pointer"
-            >
-              {filmstripCollapsed ? (
-                <ChevronUp className="w-3.5 h-3.5 text-[#9a9a9a]" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a]" />
-              )}
-              <span>Captured Snapshots ({liveFilmstrip.length})</span>
-            </button>
-            <div className="flex items-center gap-2">
-              <span className="hidden sm:inline">
-                Click shot to inspect still · Printer icon to print
-              </span>
-              {onToggleFilmstripCollapsed && (
-                <button
-                  type="button"
-                  onClick={onToggleFilmstripCollapsed}
-                  className="px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#303030] border border-[#353535] text-[10px] text-[#d2d2d2] cursor-pointer"
-                >
-                  {filmstripCollapsed ? "Show" : "Hide"}
-                </button>
-              )}
-            </div>
+      <div className="px-3 py-1.5 bg-[#191919] border-t border-[#2f2f2f] shrink-0 space-y-1.5">
+        <div className="flex items-center justify-between text-[10.5px] text-[#a8a8a8]">
+          <button
+            type="button"
+            onClick={onToggleFilmstripCollapsed}
+            className="flex items-center gap-1.5 font-medium text-[#dfdfdf] hover:text-white tabular-nums cursor-pointer"
+          >
+            {filmstripCollapsed ? (
+              <ChevronUp className="w-3.5 h-3.5 text-[#9a9a9a]" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-[#9a9a9a]" />
+            )}
+            <span>Captured Snapshots ({liveFilmstrip.length})</span>
+          </button>
+          <div className="flex items-center gap-1.5">
+            <span className="hidden sm:inline mr-1">
+              {liveFilmstrip.length > 0
+                ? "Click shot to inspect still · Printer icon to print"
+                : "Next shot: #001 · Press Space or Capture Snapshot"}
+            </span>
+            {liveFilmstrip.length > 0 && onClearLiveFilmstrip && (
+              <button
+                type="button"
+                onClick={onClearLiveFilmstrip}
+                title="Clear snapshots from this strip (keeps saved files on disk)"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#362225] border border-[#353535] hover:border-[#63373d] text-[10px] text-[#d2d2d2] hover:text-[#ffb8be] transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-2.5 h-2.5" />
+                <span>Clear</span>
+              </button>
+            )}
+            {onToggleFilmstripCollapsed && (
+              <button
+                type="button"
+                onClick={onToggleFilmstripCollapsed}
+                className="px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#303030] border border-[#353535] text-[10px] text-[#d2d2d2] cursor-pointer"
+              >
+                {filmstripCollapsed ? "Show" : "Hide"}
+              </button>
+            )}
           </div>
-          {!filmstripCollapsed && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            {liveFilmstrip.map((shot) => {
-              const selected = activeLiveShotIndex === shot.shotIndex;
-              return (
-                <div
-                  key={`${shot.shotIndex}-${shot.sourcePath}`}
-                  className={`relative group shrink-0 w-[84px] h-[60px] rounded overflow-hidden border bg-[#111111] ${
-                    selected
-                      ? "border-[#2680eb] ring-1 ring-[#2680eb]"
-                      : "border-[#363636] hover:border-[#555555]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectLiveShot(shot)}
-                    title={`#${shot.shotIndex} ${shot.fileName} — click to inspect still`}
-                    className="w-full h-full block cursor-pointer"
+        </div>
+        {!filmstripCollapsed &&
+          (liveFilmstrip.length === 0 ? (
+            <div className="py-2 px-2.5 rounded-md bg-[#141416] border border-dashed border-[#2e2e34] flex items-center justify-between gap-2 text-[10.5px] text-[#9696a0]">
+              <span>
+                No snapshots captured in this event session yet. Click Capture
+                Snapshot or press Space to capture #001.
+              </span>
+              <button
+                type="button"
+                disabled={busyCapturing || connecting || Boolean(streamError)}
+                onClick={() => {
+                  const fullUrl = grabFrameDataUrl(undefined, true);
+                  if (fullUrl) onCaptureSnapshot(fullUrl, null);
+                }}
+                className="px-2.5 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-50 text-white text-[10px] font-semibold shrink-0 cursor-pointer"
+              >
+                Capture #001
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {liveFilmstrip.map((shot) => {
+                const selected = activeLiveShotIndex === shot.shotIndex;
+                return (
+                  <div
+                    key={`${shot.shotIndex}-${shot.sourcePath}`}
+                    className={`relative group shrink-0 w-[84px] h-[60px] rounded overflow-hidden border bg-[#111111] ${
+                      selected
+                        ? "border-[#2680eb] ring-1 ring-[#2680eb]"
+                        : "border-[#363636] hover:border-[#555555]"
+                    }`}
                   >
-                    <img
-                      src={shot.thumbDataUrl}
-                      alt={shot.fileName}
-                      className="w-full h-full object-cover block"
-                    />
-                  </button>
-                  <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
-                    #{String(shot.shotIndex).padStart(3, "0")}
-                  </span>
-                  {shot.status === "saved" ? (
-                    <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-xs bg-[#1e4735]/90 text-[#89f0c2] text-[8px] flex items-center gap-0.5 pointer-events-none">
-                      <Check className="w-2.5 h-2.5" />
-                      {shot.printed ? "PRT" : "OK"}
+                    <button
+                      type="button"
+                      onClick={() => onSelectLiveShot(shot)}
+                      title={`#${shot.shotIndex} ${shot.fileName} — click to inspect still`}
+                      className="w-full h-full block cursor-pointer"
+                    >
+                      <img
+                        src={shot.thumbDataUrl}
+                        alt={shot.fileName}
+                        className="w-full h-full object-cover block"
+                      />
+                    </button>
+                    <span className="absolute top-0.5 left-0.5 px-1 rounded-xs bg-black/75 text-[8.5px] text-[#dcdcdc] tabular-nums pointer-events-none">
+                      #{String(shot.shotIndex).padStart(3, "0")}
                     </span>
-                  ) : (
+                    {shot.status === "saved" ? (
+                      <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded-xs bg-[#1e4735]/90 text-[#89f0c2] text-[8px] flex items-center gap-0.5 pointer-events-none">
+                        <Check className="w-2.5 h-2.5" />
+                        {shot.printed ? "PRT" : "OK"}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSaveLiveShot(shot);
+                        }}
+                        className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[8.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Save className="w-2.5 h-2.5" />
+                        <span>Save</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSaveLiveShot(shot);
+                        onQuickPrintLiveShot(shot);
                       }}
-                      className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white text-[8.5px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                      title={`Print #${shot.shotIndex}`}
+                      className="absolute top-0.5 right-0.5 p-1 rounded bg-black/80 hover:bg-[#2680eb] text-[#e6e6e6] hover:text-white cursor-pointer"
                     >
-                      <Save className="w-2.5 h-2.5" />
-                      <span>Save</span>
+                      <Printer className="w-2.5 h-2.5" />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onQuickPrintLiveShot(shot);
-                    }}
-                    title={`Print #${shot.shotIndex}`}
-                    className="absolute top-0.5 right-0.5 p-1 rounded bg-black/80 hover:bg-[#2680eb] text-[#e6e6e6] hover:text-white cursor-pointer"
-                  >
-                    <Printer className="w-2.5 h-2.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-          )}
-        </div>
-      )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+      </div>
 
       {!isWideLayout && !isExpanded && (
         <div

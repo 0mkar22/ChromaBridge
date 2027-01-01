@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Loader2, X } from "lucide-react";
 import type { AppSettings } from "../types/chroma";
 
 interface SettingsModalProps {
@@ -16,6 +16,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -28,19 +39,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/72 backdrop-blur-[1.5px] flex items-center justify-center p-4"
+    >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-[380px] bg-[#242424] border border-[#3e3e3e] rounded-md shadow-[0_16px_40px_rgba(0,0,0,0.65)] overflow-hidden"
+        className="w-full max-w-[390px] bg-[#222227] border border-[#3c3c45] rounded-xl shadow-[0_20px_48px_rgba(0,0,0,0.72)] overflow-hidden"
       >
-        <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#1e1e1e] border-b border-[#333333]">
-          <h2 className="text-[12.5px] font-semibold text-[#ebebeb]">
+        <div className="flex items-center justify-between px-4 py-3 bg-[#19191d] border-b border-[#303037]">
+          <h2 className="text-[12.5px] font-semibold text-[#ebebef]">
             ChromaBridge Preferences
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded hover:bg-[#333333] text-[#a8a8a8] cursor-pointer"
+            title="Close (Esc)"
+            className="p-1 rounded-md hover:bg-[#2f2f37] text-[#a8a8b2] hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -104,9 +121,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="submit"
             disabled={saving}
-            className="px-3.5 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] text-white font-medium text-[11.5px] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-50 text-white font-semibold text-[11.5px] cursor-pointer"
           >
-            {saving ? "Saving..." : "Save"}
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{saving ? "Saving..." : "Save"}</span>
           </button>
         </div>
       </form>

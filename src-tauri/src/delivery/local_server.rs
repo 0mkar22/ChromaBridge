@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tiny_http::{Header, Response, Server};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_WIFI_PORT: u16 = 8787;
 
@@ -49,6 +50,12 @@ impl RunningHttpHandle {
     }
 }
 
+impl Drop for RunningHttpHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct RegistryState {
     photos_by_id: HashMap<String, SharedWifiPhoto>,
     ordered_ids: Vec<String>,
@@ -86,30 +93,36 @@ impl LocalWifiServer {
         port: u16,
         enable_gallery: bool,
     ) -> Result<u16, String> {
-        {
-            let mut h_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = h_guard.as_mut() {
-                if existing.port == port && existing.bind_host == bind_host && port != 0 {
-                    if let Ok(mut reg) = self.registry.lock() {
-                        reg.enable_gallery = enable_gallery;
-                    }
-                    return Ok(existing.port);
+        let mut h_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = h_guard.as_mut() {
+            if existing.port == port && existing.bind_host == bind_host && port != 0 {
+                if let Ok(mut reg) = self.registry.lock() {
+                    reg.enable_gallery = enable_gallery;
                 }
-                existing.stop();
+                return Ok(existing.port);
             }
-            *h_guard = None;
+            existing.stop();
         }
+        *h_guard = None;
 
         if let Ok(mut reg) = self.registry.lock() {
             reg.enable_gallery = enable_gallery;
         }
 
         let addr = format!("{bind_host}:{port}");
-        let server = Server::http(&addr)
-            .map_err(|e| format!("Failed starting Local Wi-Fi server on {addr}: {e}"))?;
-        let bound_port = server
-            .server_addr()
-            .to_ip()
+        // Direct stdlib `TcpListener` (no hidden accept thread): dropping `listener` when the loop exits
+        // synchronously closes the OS socket so toggling Off -> On on the same port never hits error 10048.
+        let listener = TcpListener::bind(&addr).map_err(|e| {
+            format!(
+                "Failed starting Local Wi-Fi server on {addr}: {e}. Try another port (e.g. 8788) if another app is using port {port}."
+            )
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed configuring non-blocking socket on {addr}: {e}"))?;
+
+        let bound_port = listener
+            .local_addr()
             .map(|a| a.port())
             .unwrap_or(port);
 
@@ -121,11 +134,10 @@ impl LocalWifiServer {
         let join_handle = std::thread::Builder::new()
             .name("cb-local-wifi-http".to_string())
             .spawn(move || {
-                run_http_loop(server, stop_thread, reg_thread, rej_thread);
+                run_http_loop(listener, stop_thread, reg_thread, rej_thread);
             })
             .map_err(|e| format!("Failed spawning Local Wi-Fi server thread: {e}"))?;
 
-        let mut h_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         *h_guard = Some(RunningHttpHandle {
             port: bound_port,
             bind_host: bind_host.to_string(),
@@ -265,108 +277,223 @@ fn clean_route_id(raw_tail: &str) -> Option<&str> {
     Some(path_only)
 }
 
-fn respond_html(req: tiny_http::Request, status: u16, html: String) {
-    let hdr = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
-    let _ = req.respond(
-        Response::from_string(html)
-            .with_status_code(status)
-            .with_header(hdr),
-    );
-}
-
 fn run_http_loop(
-    server: Server,
+    listener: TcpListener,
     stop_flag: Arc<AtomicBool>,
     registry: Arc<Mutex<RegistryState>>,
     is_rejected_fn: RejectCheckFn,
 ) {
     while !stop_flag.load(Ordering::Relaxed) {
-        let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(250)) else {
-            continue;
-        };
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let reg_conn = Arc::clone(&registry);
+                let rej_conn = Arc::clone(&is_rejected_fn);
+                std::thread::spawn(move || {
+                    handle_http_connection(stream, &reg_conn, &rej_conn);
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    // `listener` drops right here, immediately closing the bound TCP port in the OS kernel.
+}
 
-        let raw_url = req.url().to_string();
-        let path_part = raw_url.split('?').next().unwrap_or(&raw_url);
+fn read_http_request_target(stream: &mut TcpStream) -> Option<(String, String)> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
 
-        if path_part == "/" || path_part.is_empty() {
-            let (enable_gallery, event_title, active_sid, items) = {
-                let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                let list: Vec<SharedWifiPhoto> = reg
-                    .ordered_ids
-                    .iter()
-                    .filter_map(|id| reg.photos_by_id.get(id).cloned())
-                    .collect();
-                (
-                    reg.enable_gallery,
-                    reg.active_event_title.clone(),
-                    reg.active_session_id.clone(),
-                    list,
-                )
-            };
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    let deadline = Instant::now() + Duration::from_secs(3);
 
-            if !enable_gallery {
-                let html = render_welcome_only_html(&event_title);
-                respond_html(req, 200, html);
+    while buf.len() < 8192 && Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
                 continue;
             }
-
-            let visible: Vec<SharedWifiPhoto> = items
-                .into_iter()
-                .filter(|p| {
-                    let matches_session = match (&active_sid, &p.session_id) {
-                        (Some(act), Some(ps)) => act == ps,
-                        _ => true,
-                    };
-                    matches_session
-                        && p.file_path.exists()
-                        && !(is_rejected_fn)(p.session_id.as_deref(), &p.source_key)
-                })
-                .collect();
-
-            let html = render_gallery_index_html(&event_title, &visible);
-            respond_html(req, 200, html);
-            continue;
+            Err(_) => return None,
         }
-
-        if let Some(tail) = path_part.strip_prefix("/p/") {
-            let Some(pid) = clean_route_id(tail) else {
-                respond_html(req, 404, render_404_html());
-                continue;
-            };
-            let (photo_opt, enable_gallery) = {
-                let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                (reg.photos_by_id.get(pid).cloned(), reg.enable_gallery)
-            };
-            let Some(photo) = photo_opt.filter(|p| p.file_path.exists()) else {
-                respond_html(req, 404, render_404_html());
-                continue;
-            };
-            respond_html(req, 200, render_photo_page_html(&photo, enable_gallery));
-            continue;
-        }
-
-        if let Some(tail) = path_part.strip_prefix("/img/") {
-            serve_photo_binary(req, tail, &registry, false);
-            continue;
-        }
-
-        if let Some(tail) = path_part.strip_prefix("/dl/") {
-            serve_photo_binary(req, tail, &registry, true);
-            continue;
-        }
-
-        respond_html(req, 404, render_404_html());
     }
+
+    let req_str = String::from_utf8_lossy(&buf);
+    let first_line = req_str.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let raw_target = parts.next()?.to_string();
+    Some((method, raw_target))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+    head_only: bool,
+) {
+    let reason = match status_code {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let mut header = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
+
+    let _ = stream.write_all(header.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn respond_html(stream: &mut TcpStream, status: u16, html: String, head_only: bool) {
+    write_http_response(
+        stream,
+        status,
+        "text/html; charset=utf-8",
+        &[],
+        html.as_bytes(),
+        head_only,
+    );
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    registry: &Arc<Mutex<RegistryState>>,
+    is_rejected_fn: &RejectCheckFn,
+) {
+    let Some((method, raw_url)) = read_http_request_target(&mut stream) else {
+        return;
+    };
+    let head_only = method == "HEAD";
+    if method != "GET" && !head_only {
+        respond_html(
+            &mut stream,
+            405,
+            "<html><body>Method Not Allowed</body></html>".to_string(),
+            head_only,
+        );
+        return;
+    }
+
+    let path_part = raw_url.split('?').next().unwrap_or(&raw_url);
+
+    if path_part == "/" || path_part.is_empty() {
+        let (enable_gallery, event_title, active_sid, items) = {
+            let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let list: Vec<SharedWifiPhoto> = reg
+                .ordered_ids
+                .iter()
+                .filter_map(|id| reg.photos_by_id.get(id).cloned())
+                .collect();
+            (
+                reg.enable_gallery,
+                reg.active_event_title.clone(),
+                reg.active_session_id.clone(),
+                list,
+            )
+        };
+
+        if !enable_gallery {
+            respond_html(
+                &mut stream,
+                200,
+                render_welcome_only_html(&event_title),
+                head_only,
+            );
+            return;
+        }
+
+        let visible: Vec<SharedWifiPhoto> = items
+            .into_iter()
+            .filter(|p| {
+                let matches_session = match (&active_sid, &p.session_id) {
+                    (Some(act), Some(ps)) => act == ps,
+                    _ => true,
+                };
+                matches_session
+                    && p.file_path.exists()
+                    && !(is_rejected_fn)(p.session_id.as_deref(), &p.source_key)
+            })
+            .collect();
+
+        respond_html(
+            &mut stream,
+            200,
+            render_gallery_index_html(&event_title, &visible),
+            head_only,
+        );
+        return;
+    }
+
+    if let Some(tail) = path_part.strip_prefix("/p/") {
+        let Some(pid) = clean_route_id(tail) else {
+            respond_html(&mut stream, 404, render_404_html(), head_only);
+            return;
+        };
+        let (photo_opt, enable_gallery) = {
+            let reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            (reg.photos_by_id.get(pid).cloned(), reg.enable_gallery)
+        };
+        let Some(photo) = photo_opt.filter(|p| p.file_path.exists()) else {
+            respond_html(&mut stream, 404, render_404_html(), head_only);
+            return;
+        };
+        respond_html(
+            &mut stream,
+            200,
+            render_photo_page_html(&photo, enable_gallery),
+            head_only,
+        );
+        return;
+    }
+
+    if let Some(tail) = path_part.strip_prefix("/img/") {
+        serve_photo_binary(&mut stream, tail, registry, false, head_only);
+        return;
+    }
+
+    if let Some(tail) = path_part.strip_prefix("/dl/") {
+        serve_photo_binary(&mut stream, tail, registry, true, head_only);
+        return;
+    }
+
+    respond_html(&mut stream, 404, render_404_html(), head_only);
 }
 
 fn serve_photo_binary(
-    req: tiny_http::Request,
+    stream: &mut TcpStream,
     raw_tail: &str,
     registry: &Arc<Mutex<RegistryState>>,
     as_attachment: bool,
+    head_only: bool,
 ) {
     let Some(pid) = clean_route_id(raw_tail) else {
-        respond_html(req, 404, render_404_html());
+        respond_html(stream, 404, render_404_html(), head_only);
         return;
     };
     let photo_opt = {
@@ -374,11 +501,11 @@ fn serve_photo_binary(
         reg.photos_by_id.get(pid).cloned()
     };
     let Some(photo) = photo_opt else {
-        respond_html(req, 404, render_404_html());
+        respond_html(stream, 404, render_404_html(), head_only);
         return;
     };
     let Ok(bytes) = std::fs::read(&photo.file_path) else {
-        respond_html(req, 404, render_404_html());
+        respond_html(stream, 404, render_404_html(), head_only);
         return;
     };
 
@@ -389,10 +516,7 @@ fn serve_photo_binary(
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     let mime = if is_png { "image/png" } else { "image/jpeg" };
 
-    let mut resp = Response::from_data(bytes);
-    if let Ok(ct) = Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()) {
-        resp = resp.with_header(ct);
-    }
+    let mut headers = Vec::new();
     if as_attachment {
         let safe_name: String = photo
             .file_name
@@ -404,12 +528,12 @@ fn serve_photo_binary(
         } else {
             safe_name
         };
-        let cd_val = format!("attachment; filename=\"{dl_name}\"");
-        if let Ok(cd) = Header::from_bytes(&b"Content-Disposition"[..], cd_val.as_bytes()) {
-            resp = resp.with_header(cd);
-        }
+        headers.push((
+            "Content-Disposition",
+            format!("attachment; filename=\"{dl_name}\""),
+        ));
     }
-    let _ = req.respond(resp);
+    write_http_response(stream, 200, mime, &headers, &bytes, head_only);
 }
 
 fn render_photo_page_html(photo: &SharedWifiPhoto, gallery_enabled: bool) -> String {
@@ -607,5 +731,23 @@ mod tests {
         assert_eq!(miss.status().as_u16(), 404);
 
         srv.stop();
+    }
+
+    #[test]
+    fn local_server_can_stop_and_immediately_rebind_same_port_repeatedly() {
+        let srv = LocalWifiServer::new(Arc::new(|_, _| false));
+        let fixed_port = srv.start("127.0.0.1", 0, true).expect("initial start");
+        srv.stop();
+
+        // Toggle Off -> On 5 times on the exact same TCP port without os error 10048
+        for _ in 0..5 {
+            let bound = srv
+                .start("127.0.0.1", fixed_port, true)
+                .expect("rebind exact same port immediately after stop");
+            assert_eq!(bound, fixed_port);
+            assert!(srv.is_running());
+            srv.stop();
+            assert!(!srv.is_running());
+        }
     }
 }

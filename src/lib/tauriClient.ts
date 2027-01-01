@@ -50,6 +50,7 @@ import type {
   PrintPreviewPayload,
   PrintQueueJob,
   PrintQueueSnapshot,
+  QrBooleanMatrix,
   QrEcLevel,
   QrPreviewPayload,
   ReferenceAnalysisPayload,
@@ -248,6 +249,27 @@ export const chromaApi = {
     roundedCard: boolean;
     ecLevel: QrEcLevel;
   }) => invoke<QrPreviewPayload>("generate_qr_preview", { req: params }),
+
+  generateQrMatrix: (url: string, ecLevel: QrEcLevel = "m") =>
+    invoke<QrBooleanMatrix>("generate_qr_matrix", { url, ecLevel }),
+
+  saveRawPngCard: (pngBase64: string, destPath: string) =>
+    invoke<string>("save_raw_png_card", { pngBase64, destPath }),
+
+  printRawPngCard: (params: {
+    pngBase64: string;
+    label: string;
+    printJob: PrintJobConfig;
+  }) => invoke<PrintQueueJob>("print_raw_png_card", params),
+
+  pickSavePngCardPath: async (defaultFileName: string): Promise<string | null> => {
+    const selected = await save({
+      title: "Save 300-DPI Event QR Card PNG",
+      defaultPath: defaultFileName,
+      filters: [{ name: "PNG Image (300 DPI)", extensions: ["png"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
 
   saveOverlayPreset: (name: string, config: OverlayConfig) =>
     invoke<OverlayPresetMeta>("save_overlay_preset", { name, config }),
@@ -578,6 +600,14 @@ export const chromaApi = {
       handler(e.payload)
     ),
 
+  onLiveWallClosed: (handler: () => void): Promise<UnlistenFn> =>
+    listen("live-wall-closed", () => handler()),
+
+  onGDriveQrFallbackWarning: (
+    handler: (msg: string) => void
+  ): Promise<UnlistenFn> =>
+    listen<string>("gdrive-qr-fallback-warning", (e) => handler(e.payload)),
+
   openExternalUrl: (url: string) => openPath(url),
 
   // --- Feature 5: Event Session Manager ---
@@ -595,6 +625,15 @@ export const chromaApi = {
 
   deleteEventSession: (id: string) =>
     invoke<void>("delete_event_session", { id }),
+
+  resetLiveSessionRuntime: (
+    nextShotCounter: number,
+    clearActiveImage: boolean
+  ) =>
+    invoke<void>("reset_live_session_runtime", {
+      nextShotCounter,
+      clearActiveImage,
+    }),
 
   // --- Feature 6: Imported .cube 3D LUTs & Custom Preset Library ---
 

@@ -21,8 +21,8 @@ const MAX_WALL_HISTORY_ITEMS: usize = 36;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QrDeliverySource {
-    #[default]
     ManualTemplate,
+    #[default]
     GoogleDrive,
     LocalWifi,
 }
@@ -65,7 +65,7 @@ pub struct GuestDeliveryConfig {
 impl Default for GuestDeliveryConfig {
     fn default() -> Self {
         Self {
-            qr_source: QrDeliverySource::ManualTemplate,
+            qr_source: QrDeliverySource::GoogleDrive,
             gdrive_auto_upload: false,
             gdrive_link_mode: GDriveQrLinkMode::FileView,
             wifi_enabled: false,
@@ -119,6 +119,7 @@ pub struct PreparedShotDelivery {
     pub qr_url_override: Option<String>,
     /// Best available guest share URL (Google Drive or Local Wi-Fi) for the Guest Live Wall corner QR card.
     pub guest_share_url: Option<String>,
+    pub fell_back_to_folder_offline: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,8 +130,11 @@ pub struct LiveWallShotItem {
     pub file_name: String,
     pub shot_index: usize,
     pub image_data_url: String,
+    pub photo_url: Option<String>,
     pub qr_data_url: Option<String>,
     pub qr_url: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub captured_at_ms: i64,
 }
 
@@ -156,6 +160,7 @@ pub struct GuestDeliveryStatusPayload {
 }
 
 pub type LiveWallUpdateObserver = Arc<dyn Fn(&LiveWallShotItem) + Send + Sync>;
+pub type FallbackWarningObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct DeliveryCoordinator {
     app_data_dir: PathBuf,
@@ -167,6 +172,7 @@ pub struct DeliveryCoordinator {
     recent_qr_by_source: Mutex<HashMap<String, String>>,
     logo_data_url_cache: Mutex<Option<(String, String)>>,
     on_live_wall_shot: Mutex<Option<LiveWallUpdateObserver>>,
+    on_fallback_warning: Mutex<Option<FallbackWarningObserver>>,
 }
 
 impl DeliveryCoordinator {
@@ -174,7 +180,19 @@ impl DeliveryCoordinator {
         app_data_dir: PathBuf,
         active_session_resolver: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Arc<Self> {
-        let initial_cfg = GuestDeliveryConfig::load_from_dir(&app_data_dir);
+        let mut initial_cfg = GuestDeliveryConfig::load_from_dir(&app_data_dir);
+        // Always start Offline Local Wi-Fi server in the OFF state on fresh app launch so it never
+        // auto-binds a LAN socket unprompted; operator toggles it ON explicitly for live events.
+        initial_cfg.wifi_enabled = false;
+        if initial_cfg.qr_source == QrDeliverySource::LocalWifi {
+            initial_cfg.qr_source = QrDeliverySource::GoogleDrive;
+        }
+        // Heal legacy configs where `gdriveAutoUpload: true` was enabled while `qrSource` stayed `manual_template`
+        if initial_cfg.gdrive_auto_upload && initial_cfg.qr_source == QrDeliverySource::ManualTemplate
+        {
+            initial_cfg.qr_source = QrDeliverySource::GoogleDrive;
+            let _ = initial_cfg.save_to_dir(&app_data_dir);
+        }
         let gdrive = GoogleDriveManager::new(app_data_dir.clone());
 
         let app_dir_for_rej = app_data_dir.clone();
@@ -189,10 +207,6 @@ impl DeliveryCoordinator {
                 .unwrap_or(false)
         }));
 
-        if initial_cfg.wifi_enabled {
-            let _ = wifi.start("0.0.0.0", initial_cfg.wifi_port, initial_cfg.wifi_enable_gallery);
-        }
-
         let coord = Arc::new(Self {
             app_data_dir,
             config: Mutex::new(initial_cfg),
@@ -203,6 +217,7 @@ impl DeliveryCoordinator {
             recent_qr_by_source: Mutex::new(HashMap::new()),
             logo_data_url_cache: Mutex::new(None),
             on_live_wall_shot: Mutex::new(None),
+            on_fallback_warning: Mutex::new(None),
         });
         coord.sync_wifi_context();
         coord
@@ -211,6 +226,20 @@ impl DeliveryCoordinator {
     pub fn set_live_wall_observer(&self, cb: LiveWallUpdateObserver) {
         if let Ok(mut g) = self.on_live_wall_shot.lock() {
             *g = Some(cb);
+        }
+    }
+
+    pub fn set_fallback_warning_observer(&self, cb: FallbackWarningObserver) {
+        if let Ok(mut g) = self.on_fallback_warning.lock() {
+            *g = Some(cb);
+        }
+    }
+
+    /// Clears the Guest Live Wall history when creating a New Event or switching Event Sessions
+    /// so previous-event photos never appear on the TV/projector slideshow.
+    pub fn reset_live_wall_history(&self) {
+        if let Ok(mut hist) = self.wall_history.lock() {
+            hist.clear();
         }
     }
 
@@ -244,16 +273,29 @@ impl DeliveryCoordinator {
     }
 
     pub fn update_config(self: &Arc<Self>, next: GuestDeliveryConfig) -> Result<GuestDeliveryStatusPayload, String> {
-        let clean = next.sanitized();
-        clean.save_to_dir(&self.app_data_dir)?;
+        let prev_auto_upload = self.config().gdrive_auto_upload;
+        let mut clean = next.sanitized();
+        // Turning ON Google Drive Auto-Upload automatically activates Per-Photo Google Drive QR links
+        // unless the operator explicitly chose Offline Local Wi-Fi.
+        if !prev_auto_upload
+            && clean.gdrive_auto_upload
+            && clean.qr_source == QrDeliverySource::ManualTemplate
+        {
+            clean.qr_source = QrDeliverySource::GoogleDrive;
+        }
 
+        // Start or stop the socket FIRST before persisting `wifi_enabled` so a failed bind never
+        // leaves `wifi_enabled: true` stuck in `delivery_config.json`.
         if clean.wifi_enabled {
-            self.wifi
+            let actual_port = self
+                .wifi
                 .start("0.0.0.0", clean.wifi_port, clean.wifi_enable_gallery)?;
+            clean.wifi_port = actual_port;
         } else {
             self.wifi.stop();
         }
 
+        clean.save_to_dir(&self.app_data_dir)?;
         {
             let mut g = self.config.lock().unwrap_or_else(|e| e.into_inner());
             *g = clean;
@@ -301,6 +343,7 @@ impl DeliveryCoordinator {
             cfg.qr_source == QrDeliverySource::GoogleDrive || cfg.gdrive_auto_upload;
         let mut claimed_drive_id = None;
         let mut drive_qr_url = None;
+        let mut fell_back_offline = false;
 
         if want_drive {
             if let Some(fid) = folder_id.as_deref() {
@@ -310,6 +353,7 @@ impl DeliveryCoordinator {
                 {
                     claimed_drive_id = claimed.claimed_file_id;
                     drive_qr_url = Some(claimed.qr_url);
+                    fell_back_offline = claimed.fell_back_to_folder;
                 }
             }
         }
@@ -325,7 +369,15 @@ impl DeliveryCoordinator {
         };
 
         let qr_url_override = match cfg.qr_source {
-            QrDeliverySource::ManualTemplate => None,
+            QrDeliverySource::ManualTemplate => {
+                // Even if legacy config said ManualTemplate, if gdrive_auto_upload is active and user has
+                // no custom manual template typed, stamp the per-photo Drive URL automatically.
+                if cfg.gdrive_auto_upload {
+                    drive_qr_url.clone()
+                } else {
+                    None
+                }
+            }
             QrDeliverySource::GoogleDrive => drive_qr_url.clone(),
             QrDeliverySource::LocalWifi => wifi_url.clone(),
         };
@@ -341,6 +393,7 @@ impl DeliveryCoordinator {
             drive_folder_id: folder_id,
             qr_url_override,
             guest_share_url,
+            fell_back_to_folder_offline: fell_back_offline,
         }
     }
 
@@ -402,11 +455,24 @@ impl DeliveryCoordinator {
             self.cache_logo_if_needed(logo_p);
         }
 
-        let effective_qr_url = overlay_resolved_qr_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| prepared.guest_share_url.clone());
+        if prepared.fell_back_to_folder_offline {
+            if let Ok(obs) = self.on_fallback_warning.lock() {
+                if let Some(cb) = obs.as_ref() {
+                    cb("Offline with 0 cached Google Drive IDs — QR fell back to Event Folder link.");
+                }
+            }
+        }
+
+        // Priority for Live Wall QR: use the exact per-photo `guest_share_url` (or stamped `overlay_resolved_qr_url`)
+        let effective_qr_url = prepared
+            .guest_share_url
+            .clone()
+            .or_else(|| {
+                overlay_resolved_qr_url
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
 
         if let Some(qr_u) = effective_qr_url.as_ref() {
             if let Ok(mut map) = self.recent_qr_by_source.lock() {
@@ -428,6 +494,7 @@ impl DeliveryCoordinator {
             file_name,
             shot_index,
             effective_qr_url.as_deref(),
+            sess.as_ref().map(|s| s.id.clone()),
         ) {
             {
                 let mut hist = self.wall_history.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,11 +553,20 @@ impl DeliveryCoordinator {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let latest_shot = hist.first().cloned();
+        let active_sid = sess.as_ref().map(|s| s.id.clone());
+        let cull_map = sess.map(|s| s.photo_cull).unwrap_or_default();
+        let session_filtered: Vec<LiveWallShotItem> = hist
+            .into_iter()
+            .filter(|it| match (&active_sid, &it.session_id) {
+                (Some(act), Some(item_sid)) => act == item_sid,
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
+            .collect();
+        let latest_shot = session_filtered.first().cloned();
 
         // Build idle slideshow pool: prefer rated (3+ stars) non-rejected shots, falling back to non-rejected recent shots
-        let cull_map = sess.map(|s| s.photo_cull).unwrap_or_default();
-        let non_rejected: Vec<LiveWallShotItem> = hist
+        let non_rejected: Vec<LiveWallShotItem> = session_filtered
             .into_iter()
             .filter(|it| {
                 !cull_map
@@ -534,6 +610,7 @@ fn build_live_wall_shot_item(
     file_name: &str,
     shot_index: usize,
     qr_url: Option<&str>,
+    session_id: Option<String>,
 ) -> Result<LiveWallShotItem, String> {
     let dyn_img = image::open(saved_path)
         .map_err(|e| format!("Failed decoding saved shot for Live Wall: {e}"))?;
@@ -560,8 +637,10 @@ fn build_live_wall_shot_item(
         file_name: file_name.to_string(),
         shot_index,
         image_data_url,
+        photo_url: clean_qr.map(str::to_string),
         qr_data_url,
         qr_url: clean_qr.map(str::to_string),
+        session_id,
         captured_at_ms: Utc::now().timestamp_millis(),
     })
 }

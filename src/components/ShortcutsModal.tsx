@@ -53,7 +53,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
       }}
       className="fixed inset-0 z-50 bg-black/72 flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-[420px] bg-[#232323] border border-[#3d3d3d] rounded-md shadow-[0_18px_46px_rgba(0,0,0,0.7)] overflow-hidden">
+      <div className="w-full max-w-[424px] bg-[#222227] border border-[#3c3c45] rounded-xl shadow-[0_22px_52px_rgba(0,0,0,0.74)] overflow-hidden">
         <div className="flex items-center justify-between px-4 py-2.5 bg-[#1b1b1b] border-b border-[#323232]">
           <div className="flex items-center gap-2">
             <Keyboard className="w-4 h-4 text-[#75b8ff]" />

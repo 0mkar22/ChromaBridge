@@ -88,7 +88,9 @@ export const FineTunePanel: React.FC<FineTunePanelProps> = ({
             Fine-Tune & Split Tone
           </span>
           {isModified && (
-            <span className="w-1.5 h-1.5 rounded-full bg-[#2680eb]" />
+            <span className="px-1.5 py-0.2 rounded bg-[#2680eb]/22 border border-[#2680eb]/55 text-[9.5px] font-medium text-[#8cc2ff]">
+              Active
+            </span>
           )}
         </div>
         <div className="flex items-center gap-1.5">

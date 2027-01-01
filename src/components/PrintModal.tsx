@@ -4,6 +4,7 @@ import {
   Eye,
   History,
   Layers,
+  Loader2,
   Minus,
   Plus,
   Printer,
@@ -110,6 +111,17 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   useEffect(() => {
     void refreshPrinters();
   }, [refreshPrinters]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const buildJob = (): PrintJobConfig => ({
     printerName,
@@ -219,22 +231,35 @@ export const PrintModal: React.FC<PrintModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3">
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-[1.5px] flex items-center justify-center p-3"
+    >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-[384px] max-h-[90vh] flex flex-col bg-[#242424] border border-[#3e3e3e] rounded-md shadow-2xl overflow-hidden"
+        className="w-full max-w-[392px] max-h-[90vh] flex flex-col bg-[#222227] border border-[#3c3c45] rounded-xl shadow-[0_22px_54px_rgba(0,0,0,0.75)] overflow-hidden"
       >
-        <div className="flex items-center justify-between px-3 py-2 bg-[#1d1d1d] border-b border-[#333333] shrink-0">
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-[#19191d] border-b border-[#303037] shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <Printer className="w-3.5 h-3.5 text-[#6cb2ff] shrink-0" />
-            <h2 className="text-[12px] font-semibold text-[#ebebeb] truncate">
+            <h2
+              title={targetLabel}
+              className="text-[12.5px] font-semibold text-[#ebebef] truncate"
+            >
               Direct Print — {targetLabel}
             </h2>
+            <span className="px-1.5 py-0.2 rounded bg-[#232b38] border border-[#36445c] text-[9.5px] font-medium text-[#a9c8f5] shrink-0">
+              {fitMode === "fill_borderless" ? "Borderless" : "Fit"} ·{" "}
+              {paperSize.toUpperCase()}
+            </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded hover:bg-[#333333] text-[#a8a8a8] cursor-pointer"
+            title="Close (Esc)"
+            className="p-1 rounded-md hover:bg-[#2f2f37] text-[#a8a8b2] hover:text-white cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -483,10 +508,14 @@ export const PrintModal: React.FC<PrintModalProps> = ({
               disabled={submitting || previewing}
               onClick={() => void handlePreviewFile()}
               title="Open in-app Print Sheet Preview with 3mm Bleed Guide and App-Display comparison"
-              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#263445] hover:bg-[#304258] border border-[#3d5a7d] text-[#d6eaff] text-[10.5px] font-semibold cursor-pointer"
+              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg bg-[#263445] hover:bg-[#304258] disabled:opacity-50 border border-[#3d5a7d] text-[#d6eaff] text-[10.5px] font-semibold cursor-pointer"
             >
-              <Eye className="w-3.5 h-3.5 text-[#8bc2ff] shrink-0" />
-              <span>Preview Print File</span>
+              {previewing ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#8bc2ff] animate-spin shrink-0" />
+              ) : (
+                <Eye className="w-3.5 h-3.5 text-[#8bc2ff] shrink-0" />
+              )}
+              <span>{previewing ? "Rendering..." : "Preview Print File"}</span>
             </button>
             <button
               type="button"
@@ -528,9 +557,13 @@ export const PrintModal: React.FC<PrintModalProps> = ({
             <button
               type="submit"
               disabled={submitting || !canSubmitPrint}
-              className="flex items-center gap-1.5 px-3 py-1 rounded bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11px] cursor-pointer"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#2680eb] hover:bg-[#3892ff] disabled:opacity-45 text-white font-semibold text-[11px] cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
+              {submitting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Printer className="w-3.5 h-3.5" />
+              )}
               <span>{submitting ? "Queuing..." : "Print Now"}</span>
             </button>
           </div>

@@ -269,6 +269,11 @@ export interface QrPreviewPayload {
   cardPx: number;
 }
 
+export interface QrBooleanMatrix {
+  size: number;
+  modules: boolean[];
+}
+
 export interface OverlayPresetMeta {
   id: string;
   name: string;
@@ -415,7 +420,7 @@ export interface LiveFilmstripItem {
   fileName: string;
   isRaw: boolean;
   thumbDataUrl: string;
-  imagePayload: LoadedImagePayload;
+  imagePayload?: LoadedImagePayload | null;
   status: "saving" | "pending" | "saved";
   savedPath: string | null;
   cleanPath: string | null;
@@ -646,6 +651,18 @@ export interface CustomPreset {
   createdAt: string;
 }
 
+export interface SessionSnapshotRecord {
+  shotIndex: number;
+  sourcePath: string;
+  fileName: string;
+  isRaw: boolean;
+  thumbDataUrl: string;
+  status: string;
+  savedPath: string | null;
+  cleanPath: string | null;
+  printed: boolean;
+}
+
 export interface EventSession {
   id: string;
   name: string;
@@ -662,6 +679,8 @@ export interface EventSession {
   driveFolderId?: string | null;
   driveFolderName?: string | null;
   driveFolderUrl?: string | null;
+  capturedSnapshots?: SessionSnapshotRecord[];
+  shotCounter?: number;
   createdAt: string;
 }
 
@@ -837,6 +856,7 @@ export interface GDriveStatusSnapshot {
   hasClientSecret: boolean;
   oauthInProgress: boolean;
   cachedIdCount: number;
+  lastPoolError?: string | null;
   appFolders: GDriveAppFolderMeta[];
   jobs: GDriveUploadJob[];
   counts: GDriveUploadCounts;
@@ -887,8 +907,10 @@ export interface LiveWallShotItem {
   fileName: string;
   shotIndex: number;
   imageDataUrl: string;
+  photoUrl?: string | null;
   qrDataUrl: string | null;
   qrUrl: string | null;
+  sessionId?: string | null;
   capturedAtMs: number;
 }
 

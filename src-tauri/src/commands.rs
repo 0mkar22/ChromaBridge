@@ -28,10 +28,11 @@ use crate::color_engine::{FineTuneParams, RgbF32Image};
 use crate::delivery::google_drive::GDriveStatusSnapshot;
 use crate::delivery::{GuestDeliveryConfig, GuestDeliveryStatusPayload, LiveWallSnapshot};
 use crate::overlay_engine::{
-    composite_overlays_with_qr_override, delete_event_overlay_preset, encode_rgba_png_data_url,
-    inspect_overlay_png_preview, interpolate_qr_url, list_event_overlay_presets,
-    load_event_overlay_preset, render_crisp_qr_card, save_event_overlay_preset,
-    OverlayAssetPreview, OverlayConfig, OverlayPresetMeta, PreparedOverlayCache, QrPreviewPayload,
+    composite_overlays_with_qr_override, delete_event_overlay_preset, encode_qr_boolean_matrix,
+    encode_rgba_png_data_url, inspect_overlay_png_preview, interpolate_qr_url,
+    list_event_overlay_presets, load_event_overlay_preset, render_crisp_qr_card,
+    save_event_overlay_preset, OverlayAssetPreview, OverlayConfig, OverlayPresetMeta,
+    PreparedOverlayCache, QrBooleanMatrix, QrEcLevel, QrPreviewPayload,
 };
 use crate::photobooth_layout::{
     assemble_photobooth_sheet_300dpi, assemble_photobooth_sheet_300dpi_with_qr_override,
@@ -1227,6 +1228,94 @@ pub async fn generate_qr_preview(req: QrPreviewRequest) -> Result<QrPreviewPaylo
 }
 
 #[tauri::command]
+pub async fn generate_qr_matrix(
+    url: String,
+    ec_level: Option<QrEcLevel>,
+) -> Result<QrBooleanMatrix, String> {
+    encode_qr_boolean_matrix(&url, ec_level.unwrap_or(QrEcLevel::M))
+}
+
+fn decode_opaque_white_rgb8_from_png_base64(png_base64: &str) -> Result<RgbImage, String> {
+    let clean_b64 = png_base64
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(png_base64)
+        .trim();
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean_b64)
+        .map_err(|e| format!("Invalid QR card PNG base64: {e}"))?;
+    let dyn_img = image::load_from_memory(&raw_bytes)
+        .map_err(|e| format!("Failed decoding QR card PNG bytes: {e}"))?;
+    Ok(flatten_rgba8_to_opaque_white_rgb8(&dyn_img.to_rgba8()))
+}
+
+/// Saves a rendered 300-DPI Event QR Card as an opaque 24-bit sRGB PNG without applying any photo color grade.
+#[tauri::command]
+pub async fn save_raw_png_card(png_base64: String, dest_path: String) -> Result<String, String> {
+    let dest = PathBuf::from(dest_path.trim());
+    if dest.as_os_str().is_empty() {
+        return Err("Destination file path cannot be empty.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let rgb8 = decode_opaque_white_rgb8_from_png_base64(&png_base64)?;
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed creating destination folder '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        DynamicImage::ImageRgb8(rgb8)
+            .save_with_format(&dest, image::ImageFormat::Png)
+            .map_err(|e| format!("Failed saving 300-DPI Event QR Card PNG: {e}"))?;
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Save QR card task join error: {e}"))?
+}
+
+/// Sends a rendered 300-DPI Event QR Card directly to the print queue as an opaque 24-bit sRGB image
+/// with embedded `sRGB IEC61966-2.1` ICC profile, bypassing per-photo 3D LUT / color grading.
+#[tauri::command]
+pub async fn print_raw_png_card(
+    png_base64: String,
+    label: String,
+    print_job: PrintJobConfig,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PrintQueueJob, String> {
+    persist_printer_selection_settings(&print_job, &app, &state);
+    let spool_dir = temp_print_dir()?;
+    let print_job_clone = print_job.clone();
+    let ready_path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let rgb8 = decode_opaque_white_rgb8_from_png_base64(&png_base64)?;
+        let token = &Uuid::new_v4().to_string()[..10];
+        let raw_png = spool_dir.join(format!("cb_qrcard_src_{token}.png"));
+        let ready_jpg = spool_dir.join(format!("cb_qrcard_ready_{token}.jpg"));
+        DynamicImage::ImageRgb8(rgb8)
+            .save_with_format(&raw_png, image::ImageFormat::Png)
+            .map_err(|e| format!("Failed spooling QR card PNG: {e}"))?;
+        prepare_clean_print_ready_file(&raw_png, &print_job_clone, &ready_jpg)?;
+        let _ = std::fs::remove_file(&raw_png);
+        Ok(ready_jpg)
+    })
+    .await
+    .map_err(|e| format!("Print QR card spool join error: {e}"))??;
+
+    let clean_label = if label.trim().is_empty() {
+        "Event Gallery QR Card".to_string()
+    } else {
+        label.trim().to_string()
+    };
+    state
+        .print_queue
+        .enqueue_ready_file(&ready_path, &clean_label, &print_job)
+}
+
+#[tauri::command]
 pub async fn save_overlay_preset(
     name: String,
     config: OverlayConfig,
@@ -2413,6 +2502,51 @@ pub async fn list_event_sessions(app: AppHandle) -> Result<Vec<EventSession>, St
     list_sessions_in_dir(&app_dir)
 }
 
+fn apply_live_session_runtime_reset(
+    state: &AppState,
+    next_shot_counter: usize,
+    clear_active_image: bool,
+) {
+    if let Ok(guard) = state.live_watcher.lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle
+                .shot_counter
+                .store(next_shot_counter, Ordering::Relaxed);
+        }
+    }
+    if let Ok(guard) = state.tether_session.lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle
+                .shot_counter
+                .store(next_shot_counter, Ordering::Relaxed);
+        }
+    }
+    if clear_active_image {
+        if let Ok(mut img_guard) = state.active_image.lock() {
+            *img_guard = None;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn reset_live_session_runtime(
+    next_shot_counter: usize,
+    clear_active_image: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    apply_live_session_runtime_reset(&state, next_shot_counter, clear_active_image);
+    if next_shot_counter == 0 {
+        state.delivery.reset_live_wall_history();
+        state.delivery.sync_wifi_context();
+        let _ = app.emit(
+            "live-wall-config-updated",
+            state.delivery.live_wall_snapshot(None),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn create_event_session(
     request: CreateEventSessionRequest,
@@ -2437,6 +2571,14 @@ pub async fn create_event_session(
         }
         let _ = s_guard.save_to_dir(&app_dir);
     }
+    apply_live_session_runtime_reset(&state, 0, true);
+    state.delivery.reset_live_wall_history();
+    state.delivery.sync_wifi_context();
+    state.delivery.gdrive.spawn_background_pool_replenish();
+    let _ = app.emit(
+        "live-wall-config-updated",
+        state.delivery.live_wall_snapshot(None),
+    );
     Ok(created)
 }
 
@@ -2464,6 +2606,14 @@ pub async fn load_event_session(
         }
         let _ = s_guard.save_to_dir(&app_dir);
     }
+    apply_live_session_runtime_reset(&state, session.shot_counter, true);
+    state.delivery.reset_live_wall_history();
+    state.delivery.sync_wifi_context();
+    state.delivery.gdrive.spawn_background_pool_replenish();
+    let _ = app.emit(
+        "live-wall-config-updated",
+        state.delivery.live_wall_snapshot(None),
+    );
     Ok(session)
 }
 
@@ -3090,18 +3240,54 @@ pub async fn open_live_wall_window(app: AppHandle) -> Result<bool, String> {
         return Ok(true);
     }
 
-    tauri::WebviewWindowBuilder::new(
-        &app,
-        "live-wall",
-        tauri::WebviewUrl::App("index.html?view=live-wall".into()),
-    )
-    .title("ChromaBridge — Guest Live Wall")
-    .inner_size(1280.0, 720.0)
-    .min_inner_size(640.0, 360.0)
-    .decorations(false)
-    .resizable(true)
-    .build()
-    .map_err(|e| format!("Failed launching Guest Live Wall window: {e}"))?;
+    let make_builder = |isolated_data_dir: Option<PathBuf>| {
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            "live-wall",
+            tauri::WebviewUrl::App("index.html?view=live-wall".into()),
+        )
+        .title("ChromaBridge — Guest Live Wall")
+        .inner_size(1280.0, 720.0)
+        .min_inner_size(640.0, 360.0)
+        .decorations(false)
+        .resizable(true);
+
+        // WebView2 on Windows requires all webviews sharing the same UserDataFolder to pass
+        // identical `AdditionalBrowserArguments`; mismatching `main` triggers HRESULT(0x8007139F).
+        #[cfg(target_os = "windows")]
+        {
+            let main_args = app
+                .config()
+                .app
+                .windows
+                .first()
+                .and_then(|w| w.additional_browser_args.as_deref())
+                .unwrap_or("--use-fake-ui-for-media-stream --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+            if !main_args.is_empty() {
+                builder = builder.additional_browser_args(main_args);
+            }
+        }
+
+        if let Some(dir) = isolated_data_dir {
+            builder = builder.data_directory(dir);
+        }
+        builder
+    };
+
+    if let Err(primary_err) = make_builder(None).build() {
+        // Fallback to an isolated WebView2 data directory if the shared UserDataFolder state was locked
+        let fallback_dir = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("chromabridge_appdata"))
+            .join("live_wall_webview");
+        let _ = std::fs::create_dir_all(&fallback_dir);
+        make_builder(Some(fallback_dir)).build().map_err(|e| {
+            format!(
+                "Failed launching Guest Live Wall window: {e} (primary attempt: {primary_err})"
+            )
+        })?;
+    }
 
     Ok(true)
 }

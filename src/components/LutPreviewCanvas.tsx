@@ -29,6 +29,7 @@ import {
   Save,
   Sparkles,
   Star,
+  Trash2,
   Video,
   X,
 } from "lucide-react";
@@ -122,6 +123,7 @@ interface LutPreviewCanvasProps {
   onSelectLiveShot: (item: LiveFilmstripItem) => void;
   onSaveLiveShot: (item: LiveFilmstripItem) => void;
   onQuickPrintLiveShot: (item: LiveFilmstripItem) => void;
+  onClearLiveFilmstrip?: () => void;
   gdriveJobsBySource?: Record<string, GDriveUploadJob>;
   gdrivePendingCount?: number;
   onRetryGDriveUpload?: (jobOrSourceKey: string) => void;
@@ -221,6 +223,7 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
   onSelectLiveShot,
   onSaveLiveShot,
   onQuickPrintLiveShot,
+  onClearLiveFilmstrip,
   gdriveJobsBySource = {},
   gdrivePendingCount = 0,
   onRetryGDriveUpload,
@@ -1612,7 +1615,11 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                 )}
                 <span className="tabular-nums">
                   {effectiveStripMode === "live"
-                    ? `Live Capture (${filteredLiveFilmstrip.length}/${liveFilmstrip.length})`
+                    ? `Captured Snapshots (${
+                        cullFilter === "all"
+                          ? liveFilmstrip.length
+                          : `${filteredLiveFilmstrip.length}/${liveFilmstrip.length}`
+                      })`
                     : `${folderName ?? "Folder"} (${filteredFolderItems.length}/${folderItems.length})`}
                 </span>
               </button>
@@ -1696,6 +1703,20 @@ export const LutPreviewCanvas: React.FC<LutPreviewCanvasProps> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
+
+              {effectiveStripMode === "live" &&
+                liveFilmstrip.length > 0 &&
+                onClearLiveFilmstrip && (
+                  <button
+                    type="button"
+                    onClick={onClearLiveFilmstrip}
+                    title="Clear snapshots from this strip (keeps saved files on disk)"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#232323] hover:bg-[#362225] border border-[#353535] hover:border-[#63373d] text-[10px] text-[#d2d2d2] hover:text-[#ffb8be] transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-2.5 h-2.5" />
+                    <span>Clear</span>
+                  </button>
+                )}
 
               <button
                 type="button"

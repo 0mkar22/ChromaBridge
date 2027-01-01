@@ -41,6 +41,8 @@ interface TopToolbarProps {
   guestDeliveryOpen: boolean;
   wifiRunning: boolean;
   gdriveConnected: boolean;
+  gdriveEmail?: string;
+  gdriveAutoUpload?: boolean;
   gdriveCounts: GDriveUploadCounts;
   onToggleGuestDelivery: () => void;
   liveWallOpen: boolean;
@@ -75,6 +77,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   guestDeliveryOpen,
   wifiRunning,
   gdriveConnected,
+  gdriveEmail = "",
+  gdriveAutoUpload = false,
   gdriveCounts,
   onToggleGuestDelivery,
   liveWallOpen,
@@ -121,8 +125,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={() => setMenuOpen((o) => !o)}
-            title="Switch active Event Workspace (restores Output Folder, Look, Frame/QR, Printer & Print Counter)"
-            className="flex items-center gap-1.5 min-w-0 max-w-[235px] px-2.5 py-1.5 rounded bg-[#171717] hover:bg-[#1d1d1d] border border-[#373737] hover:border-[#4d4d4d] text-left transition-colors cursor-pointer"
+            title={
+              activeSession
+                ? `Active Event: ${activeSession.name} (${activeSession.date}) · ${activeSession.printCount} prints`
+                : "Switch active Event Workspace (restores Output Folder, Look, Frame/QR, Printer & Print Counter)"
+            }
+            className="flex items-center gap-1.5 min-w-0 max-w-[245px] px-2.5 py-1.5 rounded-lg bg-[#17171a] hover:bg-[#1f1f24] border border-[#35353d] hover:border-[#4d4d59] text-left transition-colors cursor-pointer"
           >
             <Calendar className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
             <span className="truncate text-[11.5px] font-medium text-[#ebebeb]">
@@ -150,7 +158,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </button>
 
           {menuOpen && (
-            <div className="absolute left-0 top-full mt-1.5 w-[310px] bg-[#222222] border border-[#3e3e3e] rounded-md shadow-[0_14px_36px_rgba(0,0,0,0.68)] z-50 overflow-hidden">
+            <div className="absolute left-0 top-full mt-1.5 w-[320px] bg-[#202025] border border-[#3c3c45] rounded-xl shadow-[0_16px_42px_rgba(0,0,0,0.72)] z-50 overflow-hidden">
               <div className="px-3 py-2 bg-[#1a1a1a] border-b border-[#303030] flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-[#dcdcdc]">
                   Event Workspaces ({sessions.length})
@@ -331,17 +339,28 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           type="button"
           onClick={onToggleGuestDelivery}
-          title="Guest Delivery — Google Drive Auto-Upload, Offline Wi-Fi Gallery & Live Wall Settings"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-[11.5px] font-medium transition-colors cursor-pointer ${
+          title={
+            gdriveConnected
+              ? `Connected · ${gdriveEmail || "Google Drive"}${
+                  gdriveAutoUpload ? " · Auto-Upload ON" : ""
+                }${wifiRunning ? " · Wi-Fi Gallery Online" : ""}`
+              : "Guest Delivery — Google Drive Auto-Upload, Offline Wi-Fi Gallery & Live Wall Settings"
+          }
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11.5px] font-medium transition-colors cursor-pointer ${
             guestDeliveryOpen
               ? "bg-[#2680eb]/25 border-[#3f91f5] text-white"
               : gdriveCounts.failed > 0
               ? "bg-[#3d1f23] hover:bg-[#4c272c] border-[#823840] text-[#ffb8bc]"
-              : "bg-[#2b2b2b] hover:bg-[#383838] border-[#3d3d3d] text-[#ebebeb]"
+              : "bg-[#27272c] hover:bg-[#34343b] border-[#3a3a42] text-[#ebebef]"
           }`}
         >
           <Share2 className="w-3.5 h-3.5 text-[#75b8ff] shrink-0" />
           <span className="hidden xl:inline">Delivery</span>
+          {gdriveConnected && gdriveAutoUpload && gdriveCounts.failed === 0 && (
+            <span className="hidden 2xl:inline px-1.5 py-0.2 rounded bg-[#183b2c] border border-[#2a694e] text-[9.5px] font-semibold text-[#89f0c2]">
+              Auto-Upload ON
+            </span>
+          )}
           {(wifiRunning || gdriveConnected) && gdriveCounts.failed === 0 && (
             <span
               className={`w-1.5 h-1.5 rounded-full shrink-0 ${

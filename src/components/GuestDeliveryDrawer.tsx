@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   Copy,
@@ -8,6 +9,7 @@ import {
   Loader2,
   LogOut,
   MonitorPlay,
+  Printer,
   QrCode,
   RefreshCw,
   Share2,
@@ -31,6 +33,7 @@ interface GuestDeliveryDrawerProps {
   onStatusChange: (next: GuestDeliveryStatusPayload) => void;
   onSessionUpdated: (updated: EventSession) => void;
   onEnableOverlayQr: () => void;
+  onOpenEventQrCardModal: () => void;
   onToggleLiveWall: () => void;
   onClose: () => void;
   onStatusToast: (msg: string, isError?: boolean) => void;
@@ -44,6 +47,7 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
   onStatusChange,
   onSessionUpdated,
   onEnableOverlayQr,
+  onOpenEventQrCardModal,
   onToggleLiveWall,
   onClose,
   onStatusToast,
@@ -55,6 +59,44 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
   const [busyReplenish, setBusyReplenish] = useState<boolean>(false);
   const [busyRetryAll, setBusyRetryAll] = useState<boolean>(false);
   const [portDraft, setPortDraft] = useState<string>("8787");
+  const [eventAlbumQrDataUrl, setEventAlbumQrDataUrl] = useState<string | null>(
+    null
+  );
+
+  const activeAlbumUrl =
+    status?.activeEventDriveFolderUrl ||
+    (status?.activeEventDriveFolderId
+      ? `https://drive.google.com/drive/folders/${status.activeEventDriveFolderId}`
+      : null);
+
+  useEffect(() => {
+    if (!open || !status?.gdrive.connected || !activeAlbumUrl) {
+      setEventAlbumQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    chromaApi
+      .generateQrPreview({
+        urlTemplate: activeAlbumUrl,
+        sampleFileName: "EventAlbum.jpg",
+        shotIndex: 1,
+        sizePct: 14,
+        fgHex: "#000000",
+        bgHex: "#FFFFFF",
+        quietModules: 2,
+        roundedCard: true,
+        ecLevel: "m",
+      })
+      .then((res) => {
+        if (!cancelled) setEventAlbumQrDataUrl(res.dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setEventAlbumQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, status?.gdrive.connected, activeAlbumUrl]);
 
   useEffect(() => {
     if (!open) return;
@@ -294,14 +336,17 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
 
           {gdrive.connected ? (
             <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded bg-[#16271f] border border-[#2a5c44]">
+              <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#16271f] border border-[#2a5c44]">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-[#89f0c2] font-semibold text-[11px]">
+                  <div
+                    title={gdrive.email}
+                    className="flex items-center gap-1.5 text-[#89f0c2] font-semibold text-[11px]"
+                  >
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">{gdrive.email}</span>
                   </div>
                   <div className="text-[10px] text-[#a9d8c2] tabular-nums mt-0.5">
-                    Offline QR ID Pool: {gdrive.cachedIdCount} ready
+                    Per-Photo QR ID Pool: {gdrive.cachedIdCount} ready
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -310,7 +355,7 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
                     disabled={busyReplenish}
                     onClick={() => void handleReplenishPool()}
                     title="Pre-fetch 100 Google Drive file IDs for instant offline-safe QR stamping"
-                    className="p-1.5 rounded bg-[#1e382c] hover:bg-[#274a3a] border border-[#35664f] text-[#b9f5d8] cursor-pointer"
+                    className="p-1.5 rounded-md bg-[#1e382c] hover:bg-[#274a3a] border border-[#35664f] text-[#b9f5d8] cursor-pointer"
                   >
                     <RefreshCw
                       className={`w-3 h-3 ${
@@ -322,13 +367,22 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
                     type="button"
                     onClick={() => void handleDisconnectGDrive()}
                     title="Disconnect Google Drive account"
-                    className="flex items-center gap-1 px-2 py-1 rounded bg-[#342022] hover:bg-[#47292c] border border-[#6e3a3f] text-[#ffb8bc] text-[10px] font-medium cursor-pointer"
+                    className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#342022] hover:bg-[#47292c] border border-[#6e3a3f] text-[#ffb8bc] text-[10px] font-medium cursor-pointer"
                   >
                     <LogOut className="w-3 h-3" />
                     <span>Disconnect</span>
                   </button>
                 </div>
               </div>
+
+              {gdrive.lastPoolError && (
+                <div className="flex items-start gap-1.5 px-2.5 py-2 rounded-lg bg-[#351f17] border border-[#734128] text-[#ffcaa6] text-[10px] leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#ffad70] shrink-0 mt-0.5" />
+                  <span className="break-words">
+                    ID Pool Fetch Error: {gdrive.lastPoolError}
+                  </span>
+                </div>
+              )}
 
               {/* Per-Event App-Managed Public Folder */}
               <div className="p-2 rounded bg-[#151515] border border-[#2d2d2d] space-y-1.5">
@@ -383,7 +437,7 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
                         onChange={(e) =>
                           void handleSelectExistingAppFolder(e.target.value)
                         }
-                        className="w-full px-2 py-1 rounded bg-[#181818] border border-[#363636] text-[#e2e2e2] text-[10.5px]"
+                        className="w-full px-2 py-1 rounded-md bg-[#181818] border border-[#363636] text-[#e2e2e2] text-[10.5px]"
                       >
                         <option value="">
                           Reuse an app-created event folder...
@@ -395,6 +449,49 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
                         ))}
                       </select>
                     )}
+                  </div>
+                )}
+
+                {/* Event Album QR Code & Printable Event QR Card Trigger */}
+                {activeAlbumUrl && (
+                  <div className="mt-2 pt-2 border-t border-[#28282f] flex items-center gap-2.5">
+                    {eventAlbumQrDataUrl ? (
+                      <img
+                        src={eventAlbumQrDataUrl}
+                        alt="Event Album QR"
+                        className="w-16 h-16 rounded-md bg-white p-1 shrink-0 border border-[#35353f]"
+                      />
+                    ) : (
+                      <div className="w-16 h-16 rounded-md bg-[#202026] border border-[#35353f] flex items-center justify-center shrink-0">
+                        <QrCode className="w-6 h-6 text-[#6f6f7a]" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10.5px] font-semibold text-[#ededf2] truncate">
+                          Event Album QR
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(activeAlbumUrl, "Event Album Drive link")
+                          }
+                          title={activeAlbumUrl}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#222229] hover:bg-[#2d2d36] border border-[#383842] text-[#cfd4e0] text-[9.5px] cursor-pointer shrink-0"
+                        >
+                          <Copy className="w-2.5 h-2.5" />
+                          <span>Copy Link</span>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onOpenEventQrCardModal}
+                        className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-md bg-[#2680eb] hover:bg-[#3892ff] text-white font-semibold text-[10.5px] cursor-pointer transition-colors"
+                      >
+                        <Printer className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">Print Event QR Card</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -469,10 +566,11 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
               </p>
               <input
                 type="text"
+                title={clientId || "Desktop OAuth Client ID"}
                 placeholder="Desktop OAuth Client ID (....apps.googleusercontent.com)"
                 value={clientId}
                 onChange={(e) => setClientId(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded bg-[#141414] border border-[#383838] text-[#efefef] text-[10.5px]"
+                className="w-full px-2.5 py-1.5 rounded-md bg-[#141414] border border-[#383838] text-[#efefef] text-[10.5px]"
               />
               <input
                 type="password"
@@ -527,7 +625,7 @@ export const GuestDeliveryDrawer: React.FC<GuestDeliveryDrawerProps> = ({
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
-                checked={config.wifiEnabled}
+                checked={wifi.running}
                 onChange={(e) =>
                   void pushConfig({
                     ...config,

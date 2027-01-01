@@ -63,23 +63,34 @@ pub fn run() {
                 let _ = handle_for_wall.emit("live-wall-update", shot);
             }));
 
+            let handle_for_fallback = app.handle().clone();
+            state
+                .delivery
+                .set_fallback_warning_observer(Arc::new(move |msg| {
+                    let _ = handle_for_fallback.emit("gdrive-qr-fallback-warning", msg);
+                }));
+
             app.manage(state);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                let app_state = window.state::<AppState>();
-                app_state.delivery.wifi.stop();
-                let prev = app_state
-                    .tether_session
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take());
-                if let Some(handle) = prev {
-                    handle.shutdown_blocking();
-                }
-                if let Some(wall_win) = window.app_handle().get_webview_window("live-wall") {
-                    let _ = wall_win.close();
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                if window.label() == "live-wall" {
+                    let _ = window.app_handle().emit("live-wall-closed", ());
+                } else if window.label() == "main" {
+                    let app_state = window.state::<AppState>();
+                    app_state.delivery.wifi.stop();
+                    let prev = app_state
+                        .tether_session
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    if let Some(handle) = prev {
+                        handle.shutdown_blocking();
+                    }
+                    if let Some(wall_win) = window.app_handle().get_webview_window("live-wall") {
+                        let _ = wall_win.close();
+                    }
                 }
             }
         })
@@ -111,6 +122,9 @@ pub fn run() {
             commands::save_live_photo,
             commands::load_overlay_asset_preview,
             commands::generate_qr_preview,
+            commands::generate_qr_matrix,
+            commands::save_raw_png_card,
+            commands::print_raw_png_card,
             commands::save_overlay_preset,
             commands::list_overlay_presets,
             commands::load_overlay_preset,
@@ -164,6 +178,7 @@ pub fn run() {
             commands::load_event_session,
             commands::update_event_session,
             commands::delete_event_session,
+            commands::reset_live_session_runtime,
             commands::import_custom_cube_lut,
             commands::list_custom_cube_luts,
             commands::delete_custom_cube_lut,

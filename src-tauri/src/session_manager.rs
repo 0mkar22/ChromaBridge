@@ -16,6 +16,21 @@ pub struct PhotoCullState {
     pub rejected: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionSnapshotRecord {
+    pub shot_index: usize,
+    pub source_path: String,
+    pub file_name: String,
+    pub is_raw: bool,
+    pub thumb_data_url: String,
+    /// `"loaded"` | `"saved"`
+    pub status: String,
+    pub saved_path: Option<String>,
+    pub clean_path: Option<String>,
+    pub printed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum EventGradePreset {
@@ -77,6 +92,10 @@ pub struct EventSession {
     pub drive_folder_name: Option<String>,
     #[serde(default)]
     pub drive_folder_url: Option<String>,
+    #[serde(default)]
+    pub captured_snapshots: Vec<SessionSnapshotRecord>,
+    #[serde(default)]
+    pub shot_counter: usize,
     pub created_at: String,
 }
 
@@ -179,6 +198,8 @@ pub fn create_session_in_dir(
         drive_folder_id: None,
         drive_folder_name: None,
         drive_folder_url: None,
+        captured_snapshots: Vec::new(),
+        shot_counter: 0,
         created_at: now.to_rfc3339(),
     };
 
@@ -227,6 +248,9 @@ pub fn update_session_in_dir(
         .drive_folder_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if updated.captured_snapshots.len() > 80 {
+        updated.captured_snapshots.truncate(80);
+    }
 
     let mut sessions = read_all_sessions(app_data_dir)?;
     let slot = sessions
@@ -415,5 +439,43 @@ mod tests {
         let remaining = list_sessions_in_dir(app_dir).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second.id);
+    }
+
+    #[test]
+    fn new_event_session_initializes_empty_snapshots_and_zero_counter_isolated() {
+        let dir = tempdir().expect("create temp dir");
+        let app_dir = dir.path();
+
+        let mut gala = create_session_in_dir(app_dir, sample_create_req("Gala Night")).unwrap();
+        assert!(gala.captured_snapshots.is_empty());
+        assert_eq!(gala.shot_counter, 0);
+
+        gala.shot_counter = 14;
+        gala.captured_snapshots.push(SessionSnapshotRecord {
+            shot_index: 14,
+            source_path: "C:/Spool/LiveSnap_0014.jpg".to_string(),
+            file_name: "LiveSnap_0014.jpg".to_string(),
+            is_raw: false,
+            thumb_data_url: "data:image/jpeg;base64,AAA".to_string(),
+            status: "saved".to_string(),
+            saved_path: Some("C:/Events/Gala/Graded/LiveSnap_0014.jpg".to_string()),
+            clean_path: None,
+            printed: true,
+        });
+        update_session_in_dir(app_dir, gala.clone()).unwrap();
+
+        // Creating a brand-new event starts completely clean (0 snapshots, shot_counter = 0)
+        // without mutating the previous Gala Night session
+        let wedding = create_session_in_dir(app_dir, sample_create_req("Morning Wedding")).unwrap();
+        assert!(wedding.captured_snapshots.is_empty());
+        assert_eq!(wedding.shot_counter, 0);
+
+        let reloaded_gala = load_session_in_dir(app_dir, &gala.id).unwrap();
+        assert_eq!(reloaded_gala.shot_counter, 14);
+        assert_eq!(reloaded_gala.captured_snapshots.len(), 1);
+        assert_eq!(
+            reloaded_gala.captured_snapshots[0].file_name,
+            "LiveSnap_0014.jpg"
+        );
     }
 }

@@ -118,6 +118,8 @@ pub struct GDriveStatusSnapshot {
     pub has_client_secret: bool,
     pub oauth_in_progress: bool,
     pub cached_id_count: usize,
+    #[serde(default)]
+    pub last_pool_error: Option<String>,
     pub app_folders: Vec<GDriveAppFolderMeta>,
     pub jobs: Vec<GDriveUploadJob>,
     pub counts: GDriveUploadCounts,
@@ -348,6 +350,7 @@ struct GDriveInnerState {
     jobs: Vec<GDriveUploadJob>,
     oauth_in_progress: bool,
     replenishing_ids: bool,
+    last_pool_error: Option<String>,
 }
 
 impl GDriveInnerState {
@@ -374,6 +377,7 @@ pub struct GoogleDriveManager {
     oauth_cancel: Mutex<Arc<AtomicBool>>,
     stop_worker: AtomicBool,
     http: Client,
+    fast_http: Client,
     observer: Mutex<Option<GDriveStatusObserver>>,
 }
 
@@ -409,6 +413,12 @@ impl GoogleDriveManager {
             .build()
             .unwrap_or_else(|_| Client::new());
 
+        let fast_http = Client::builder()
+            .timeout(Duration::from_secs(7))
+            .connect_timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
         let mgr = Arc::new(Self {
             app_data_dir,
             inner: Mutex::new(GDriveInnerState {
@@ -418,11 +428,13 @@ impl GoogleDriveManager {
                 jobs,
                 oauth_in_progress: false,
                 replenishing_ids: false,
+                last_pool_error: None,
             }),
             wake_cv: Condvar::new(),
             oauth_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             stop_worker: AtomicBool::new(false),
             http,
+            fast_http,
             observer: Mutex::new(None),
         });
 
@@ -431,6 +443,8 @@ impl GoogleDriveManager {
             let _ = std::thread::Builder::new()
                 .name("cb-gdrive-uploader".to_string())
                 .spawn(move || worker_mgr.run_upload_worker_loop());
+            // Auto-pre-fetch 100 Google Drive file IDs immediately on app startup when connected
+            mgr.spawn_background_pool_replenish();
         }
 
         mgr
@@ -451,6 +465,7 @@ impl GoogleDriveManager {
             has_client_secret: !g.auth.client_secret.trim().is_empty(),
             oauth_in_progress: g.oauth_in_progress,
             cached_id_count: g.id_pool.ids.len(),
+            last_pool_error: g.last_pool_error.clone(),
             app_folders: g.app_folders.clone(),
             jobs: g.jobs.clone(),
             counts: g.counts(),
@@ -473,13 +488,27 @@ impl GoogleDriveManager {
             .unwrap_or(false)
     }
 
-    /// Claims a pre-fetched Google Drive `fileId` immediately (< 1ms, non-blocking) and triggers
-    /// background pool replenishment if remaining IDs drop below 25.
+    /// Claims a pre-fetched Google Drive `fileId` immediately (< 1ms when warm; performs an
+    /// on-demand synchronous `generateIds` fetch before stamping if the pool is empty while online)
+    /// and triggers background pool replenishment whenever remaining IDs drop below 25.
     pub fn claim_instant_qr_target(
         self: &Arc<Self>,
         link_mode: GDriveQrLinkMode,
         folder_id: &str,
     ) -> Result<ClaimedDriveTarget, String> {
+        if link_mode != GDriveQrLinkMode::EventFolder && !folder_id.trim().is_empty() {
+            let needs_on_demand_fetch = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let acct_mismatch = !g.auth.email.trim().is_empty()
+                    && !g.id_pool.account_email.is_empty()
+                    && !g.id_pool.account_email.eq_ignore_ascii_case(g.auth.email.trim());
+                g.auth.is_connected() && (g.id_pool.ids.is_empty() || acct_mismatch)
+            };
+            if needs_on_demand_fetch {
+                let _ = self.replenish_id_pool_with_client(&self.fast_http, GDRIVE_ID_POOL_BATCH_SIZE);
+            }
+        }
+
         let claimed = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let email = g.auth.email.clone();
@@ -497,9 +526,12 @@ impl GoogleDriveManager {
     pub fn spawn_background_pool_replenish(self: &Arc<Self>) {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let acct_mismatch = !g.auth.email.trim().is_empty()
+                && !g.id_pool.account_email.is_empty()
+                && !g.id_pool.account_email.eq_ignore_ascii_case(g.auth.email.trim());
             if !g.auth.is_connected()
                 || g.replenishing_ids
-                || g.id_pool.ids.len() >= GDRIVE_ID_POOL_REPLENISH_THRESHOLD
+                || (!acct_mismatch && g.id_pool.ids.len() >= GDRIVE_ID_POOL_REPLENISH_THRESHOLD)
             {
                 return;
             }
@@ -518,21 +550,41 @@ impl GoogleDriveManager {
     }
 
     pub fn replenish_id_pool_blocking(&self, count: usize) -> Result<usize, String> {
-        let (token, email) = self.ensure_valid_access_token()?;
+        self.replenish_id_pool_with_client(&self.http, count)
+    }
+
+    fn record_pool_error(&self, err: String) -> String {
+        eprintln!("[ChromaBridge][GoogleDrive] generateIds pool error: {err}");
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_pool_error = Some(err.clone());
+        }
+        self.emit_status();
+        err
+    }
+
+    fn replenish_id_pool_with_client(&self, client: &Client, count: usize) -> Result<usize, String> {
+        let (token, email) = self
+            .ensure_valid_access_token()
+            .map_err(|e| self.record_pool_error(e))?;
         let req_count = count.clamp(1, 100);
         let url = format!(
             "https://www.googleapis.com/drive/v3/files/generateIds?count={req_count}&space=drive"
         );
-        let resp = self
-            .http
+        let resp = client
             .get(&url)
             .bearer_auth(&token)
             .send()
-            .map_err(|e| format!("Failed reaching Google Drive generateIds endpoint: {e}"))?;
+            .map_err(|e| {
+                self.record_pool_error(format!(
+                    "Failed reaching Google Drive generateIds endpoint: {e}"
+                ))
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(format!("Google Drive generateIds HTTP {status}: {body}"));
+            return Err(
+                self.record_pool_error(format!("Google Drive generateIds HTTP {status}: {body}"))
+            );
         }
 
         #[derive(Deserialize)]
@@ -542,7 +594,7 @@ impl GoogleDriveManager {
         }
         let parsed: GenerateIdsResp = resp
             .json()
-            .map_err(|e| format!("Invalid generateIds response JSON: {e}"))?;
+            .map_err(|e| self.record_pool_error(format!("Invalid generateIds response JSON: {e}")))?;
 
         let total = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -557,6 +609,7 @@ impl GoogleDriveManager {
                     g.id_pool.ids.push(id);
                 }
             }
+            g.last_pool_error = None;
             write_json_atomic(&self.app_data_dir, GDRIVE_ID_POOL_FILENAME, &g.id_pool)?;
             g.id_pool.ids.len()
         };
@@ -752,7 +805,11 @@ impl GoogleDriveManager {
                 write_json_atomic(&self.app_data_dir, GDRIVE_AUTH_FILENAME, &g.auth)?;
             }
 
-            let _ = self.replenish_id_pool_blocking(GDRIVE_ID_POOL_BATCH_SIZE);
+            if let Err(e) = self.replenish_id_pool_blocking(GDRIVE_ID_POOL_BATCH_SIZE) {
+                eprintln!(
+                    "[ChromaBridge][GoogleDrive] Initial ID pool pre-fetch after OAuth failed: {e}"
+                );
+            }
             self.wake_cv.notify_all();
             Ok(())
         })();
@@ -775,6 +832,7 @@ impl GoogleDriveManager {
             g.auth.email.clear();
             g.id_pool.ids.clear();
             g.id_pool.account_email.clear();
+            g.last_pool_error = None;
             write_json_atomic(&self.app_data_dir, GDRIVE_AUTH_FILENAME, &g.auth)?;
             write_json_atomic(&self.app_data_dir, GDRIVE_ID_POOL_FILENAME, &g.id_pool)?;
         }
@@ -1406,5 +1464,39 @@ mod tests {
         assert_eq!(compute_backoff_delay_secs(1), 2);
         assert_eq!(compute_backoff_delay_secs(3), 8);
         assert_eq!(compute_backoff_delay_secs(9), 60);
+    }
+
+    #[test]
+    fn claiming_populated_pool_always_returns_direct_photo_url_never_folder() {
+        let dir = tempdir().expect("tempdir");
+        let pool = GDriveIdPoolStore {
+            account_email: "events@studio.com".to_string(),
+            ids: (1..=30).map(|n| format!("1PhotoFileId_{n:03}")).collect(),
+        };
+        write_json_atomic(dir.path(), GDRIVE_ID_POOL_FILENAME, &pool).unwrap();
+        let auth = GDriveAuthRecord {
+            email: "events@studio.com".to_string(),
+            access_token: "test_tok".to_string(),
+            refresh_token: "test_ref".to_string(),
+            expires_at_unix: Utc::now().timestamp() + 3600,
+            ..GDriveAuthRecord::default()
+        };
+        write_json_atomic(dir.path(), GDRIVE_AUTH_FILENAME, &auth).unwrap();
+
+        let mgr = GoogleDriveManager::new_without_worker_for_test(dir.path().to_path_buf());
+        let claimed = mgr
+            .claim_instant_qr_target(GDriveQrLinkMode::FileView, "1ParentEventFolderXYZ")
+            .unwrap();
+        assert_eq!(
+            claimed.claimed_file_id.as_deref(),
+            Some("1PhotoFileId_030")
+        );
+        assert_eq!(
+            claimed.qr_url,
+            "https://drive.google.com/file/d/1PhotoFileId_030/view"
+        );
+        assert!(!claimed.qr_url.contains("/drive/folders/"));
+        assert!(!claimed.fell_back_to_folder);
+        assert_eq!(mgr.snapshot().cached_id_count, 29);
     }
 }

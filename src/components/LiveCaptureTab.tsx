@@ -662,9 +662,13 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
           )}
         </div>
 
-        <div className="bg-[#181818] border border-[#2f2f2f] rounded p-1.5 flex items-center justify-between gap-1.5">
+        <div className="bg-[#181818] border border-[#2f2f2f] rounded-lg p-1.5 flex items-center justify-between gap-1.5">
           <div className="min-w-0 flex-1">
             <div
+              title={
+                outputDir ||
+                "Required first — choose folder where graded shots save"
+              }
               className={`text-[10.5px] truncate ${
                 outputDir ? "text-[#e8e8e8]" : "text-[#d4a96a] italic"
               }`}
@@ -839,15 +843,30 @@ export const LiveCaptureTab: React.FC<LiveCaptureTabProps> = ({
             })}
           </div>
         ) : (
-          <div className="px-2.5 py-2.5 rounded bg-[#181818] border border-[#2f2f2f] text-[10.5px] text-[#a8a8a8] space-y-1 text-center">
-            <div>
+          <div className="px-3 py-3 rounded-lg bg-[#17171a] border border-dashed border-[#32323a] text-[10.5px] text-[#b0b0b8] space-y-2 text-center">
+            <div className="font-medium text-[#dcdce4]">
               {refreshingDevices
                 ? "Scanning USB ports for cameras..."
-                : "No USB camera detected yet."}
+                : "No USB or video camera detected yet"}
             </div>
-            <div className="text-[9.5px] text-[#858585]">
+            <div className="text-[9.5px] text-[#8d8d96] leading-relaxed">
               Plug your Sony (PC Remote mode), Canon EOS, Nikon, or UVC camera
               into USB — ChromaBridge auto-detects it within 2 seconds.
+            </div>
+            <div>
+              <button
+                type="button"
+                disabled={refreshingDevices}
+                onClick={() => scanAllCameras(true, false)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#252830] hover:bg-[#313642] border border-[#3d4352] text-[#d6e4ff] text-[10px] font-semibold cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${
+                    refreshingDevices ? "animate-spin" : ""
+                  }`}
+                />
+                <span>Scan for Cameras</span>
+              </button>
             </div>
           </div>
         )}
